@@ -270,6 +270,88 @@ def verify_mfa():
         print(f"Error in /verify_mfa: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
+@app.route("/api/direct-share", methods=["POST"])
+def direct_share():
+    if "user_id" not in session: return jsonify({"success": False, "message": "Unauthorized"}), 401
+    try:
+        file_id = request.form.get('file_id')
+        salt_id = request.form.get('salt_id')
+        encrypted_aes_key = request.form.get('encrypted_aes_key')
+        
+        if not file_id or not salt_id or not encrypted_aes_key:
+            return jsonify({"success": False, "message": "Missing required data for direct sharing."}), 400
+            
+        user_id = session["user_id"]
+        with conn.cursor() as cursor:
+            # Verify file ownership
+            cursor.execute("SELECT id FROM files WHERE id = %s AND user_id = %s", (file_id, user_id))
+            if not cursor.fetchone():
+                return jsonify({"success": False, "message": "File not found or permission denied."}), 404
+                
+            share_id = str(uuid.uuid4())
+            expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+            
+            cursor.execute("INSERT INTO shared_files (share_id, file_id, salt_id, encrypted_aes_key, expires_at) VALUES (%s, %s, %s, %s, %s)", 
+                           (share_id, file_id, salt_id, encrypted_aes_key, expires_at))
+        conn.commit()
+        
+        share_url = url_for('view_share', share_id=share_id, _external=True)
+        return jsonify({"success": True, "share_url": share_url, "message": "5-minute destructible link created successfully!"})
+    except Exception as e:
+        conn.rollback()
+        print(f"An error occurred in /api/direct-share: {e}")
+        return jsonify({"success": False, "message": "An internal server error occurred."}), 500
+
+@app.route("/share/<share_id>")
+def view_share(share_id):
+    return render_template("share.html", share_id=share_id)
+
+@app.route("/api/share/<share_id>", methods=["GET"])
+def get_share_data(share_id):
+    try:
+        with conn.cursor() as cursor:
+            # First, clean up any expired links
+            cursor.execute("DELETE FROM shared_files WHERE expires_at <= CURRENT_TIMESTAMP")
+            conn.commit()
+            
+            # Atomic fetch and delete for the requested share_id
+            cursor.execute("""
+                DELETE FROM shared_files 
+                WHERE share_id = %s
+                RETURNING file_id, salt_id, encrypted_aes_key
+            """, (share_id,))
+            share_record = cursor.fetchone()
+            
+            if not share_record:
+                conn.commit()
+                return jsonify({"success": False, "message": "This secure link has expired, been used, or does not exist."}), 404
+                
+            file_id, salt_id, encrypted_aes_key = share_record
+            conn.commit()
+            
+            # Fetch actual file data
+            cursor.execute("SELECT encrypted_data, original_filename FROM files WHERE id = %s", (file_id,))
+            file_record = cursor.fetchone()
+            
+            if not file_record:
+                return jsonify({"success": False, "message": "The original file was deleted by the owner."}), 404
+                
+            encrypted_blob, original_filename = file_record
+            return Response(
+                bytes(encrypted_blob), 
+                mimetype='application/octet-stream', 
+                headers={
+                    "Content-Disposition": f"attachment;filename={original_filename}.enc", 
+                    "X-Share-Encrypted-AES-Key": encrypted_aes_key,
+                    "X-Share-Salt-Id": salt_id,
+                    "Access-Control-Expose-Headers": "X-Share-Encrypted-AES-Key, X-Share-Salt-Id"
+                }
+            )
+    except Exception as e:
+        conn.rollback()
+        print(f"Error in /api/share: {e}")
+        return jsonify({"success": False, "message": "An internal server error occurred."}), 500
+
 if __name__ == "__main__":
     app.run(debug=True, port=5001)
 

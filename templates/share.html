@@ -38,7 +38,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const spinner = document.getElementById('spinner');
     const buttonText = document.getElementById('button-text');
 
-    // --- Core Cryptography Functions (copied from dashboard) ---
+    // --- Core Cryptography Functions ---
     const hexToArrayBuffer = (hex) => {
         const bytes = new Uint8Array(hex.length / 2);
         for (let i = 0; i < hex.length; i += 2) {
@@ -56,18 +56,6 @@ document.addEventListener('DOMContentLoaded', () => {
             baseKey, { name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']
         );
     }
-    
-    async function decryptFile(encryptedBuffer, password, saltHex) {
-        try {
-            const key = await deriveKey(password, saltHex);
-            const iv = encryptedBuffer.slice(0, 12);
-            const data = encryptedBuffer.slice(12);
-            return await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, key, data);
-        } catch (e) {
-            console.error("Decryption failed:", e);
-            throw new Error("Decryption failed. Incorrect password or invalid file.");
-        }
-    }
 
     shareForm.addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -78,35 +66,62 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        buttonText.textContent = 'Fetching...';
+        buttonText.textContent = 'Fetching Data...';
         spinner.classList.remove('hidden');
         downloadButton.disabled = true;
 
         try {
-            // 1. Fetch the encrypted data and salt from the API
+            // 1. Fetch the encrypted data and secure headers from the API
             const response = await fetch(`/api/share/${shareId}`);
-            const result = await response.json();
-
-            if (!response.ok || !result.success) {
-                throw new Error(result.message || 'This link has expired or is invalid.');
+            
+            if (!response.ok) {
+                const result = await response.json().catch(() => ({}));
+                throw new Error(result.message || 'This link has expired, been used, or is invalid.');
             }
 
             buttonText.textContent = 'Decrypting...';
             
-            const encryptedBuffer = hexToArrayBuffer(result.encryptedData);
-            const decryptedBuffer = await decryptFile(encryptedBuffer, password, result.salt);
+            // 2. Read headers and file
+            const saltHex = response.headers.get('X-Share-Salt-Id');
+            const encryptedAesKeyHex = response.headers.get('X-Share-Encrypted-AES-Key');
+            const contentDisposition = response.headers.get('Content-Disposition');
+            let filename = 'downloaded_file';
+            if (contentDisposition && contentDisposition.includes('filename=')) {
+                filename = contentDisposition.split('filename=')[1].replace(/"/g, '').replace('.enc', '');
+            }
+            if (!saltHex || !encryptedAesKeyHex) throw new Error("Missing encryption headers. Cannot decrypt.");
 
-            // 3. Trigger browser download
-            const blob = new Blob([decryptedBuffer], {type: 'application/octet-stream'});
-            const link = document.createElement('a');
-            link.href = URL.createObjectURL(blob);
-            link.download = result.filename; // The original filename
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-            URL.revokeObjectURL(link.href);
+            const encryptedFileBuffer = await response.arrayBuffer();
 
-            document.getElementById('download-container').innerHTML = `<h2 class="text-2xl font-bold text-center text-green-400">Download Started!</h2><p class="mt-2 text-center text-sm text-gray-400">This secure link has now been destroyed.</p>`;
+            try {
+                // 3. Decrypt the share AES key
+                const directShareKey = await deriveKey(password, saltHex);
+                const encAesKeyBuffer = hexToArrayBuffer(encryptedAesKeyHex);
+                const ivAes = encAesKeyBuffer.slice(0, 12);
+                const dataAes = encAesKeyBuffer.slice(12);
+                const rawAesKey = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: ivAes }, directShareKey, dataAes);
+                
+                // 4. Decrypt the actual file using the unlocked AES key
+                const fileAesKey = await window.crypto.subtle.importKey("raw", rawAesKey, { name: 'AES-GCM' }, false, ['decrypt']);
+                const ivFile = encryptedFileBuffer.slice(0, 12);
+                const dataFile = encryptedFileBuffer.slice(12);
+                const decryptedBuffer = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: ivFile }, fileAesKey, dataFile);
+
+                // 5. Trigger browser download
+                const blob = new Blob([decryptedBuffer], {type: 'application/octet-stream'});
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(blob);
+                link.download = filename;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                URL.revokeObjectURL(link.href);
+
+                document.getElementById('download-container').innerHTML = `<h2 class="text-2xl font-bold text-center text-green-400">Download Started!</h2><p class="mt-2 text-center text-sm text-gray-400">This secure link has now been destroyed and cannot be used again.</p>`;
+            } catch (decryptionError) {
+                console.error(decryptionError);
+                throw new Error("Decryption failed. Incorrect password. The share link has been destroyed.");
+            }
 
         } catch (error) {
             message.textContent = error.message;

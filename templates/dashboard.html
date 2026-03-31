@@ -98,6 +98,37 @@
         </div>
     </div>
 
+    <div id="direct-share-modal-backdrop" class="hidden modal-backdrop flex items-center justify-center">
+        <div class="bg-gray-800 w-full max-w-lg p-6 rounded-2xl shadow-xl m-4">
+            <div class="flex justify-between items-center mb-4">
+                <h3 class="text-2xl font-bold text-indigo-400">Create Direct Link</h3>
+                <button id="close-direct-modal-btn" class="p-1 rounded-full text-gray-400 hover:bg-gray-700 hover:text-white">
+                    <svg class="w-6 h-6" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z" clip-rule="evenodd"></path></svg>
+                </button>
+            </div>
+            <div id="direct-share-form-container">
+                <p class="text-sm text-gray-400 mb-1">Direct Sharing: <strong id="direct-share-file-name" class="text-gray-200"></strong></p>
+                <p class="text-sm text-gray-400 mb-4">Set a password for this 5-minute destructible link.</p>
+                <form id="direct-share-form" class="space-y-4">
+                    <input type="hidden" id="direct-share-file-id">
+                    <div>
+                        <label for="direct-share-password" class="block text-sm font-medium text-gray-300">Link Password</label>
+                        <input type="password" id="direct-share-password" required class="mt-1 block w-full bg-gray-900 border border-gray-700 rounded-md shadow-sm py-2 px-3 text-white focus:outline-none focus:ring-indigo-500 focus:border-indigo-500" placeholder="Enter a secure password">
+                    </div>
+                    <button type="submit" id="generate-direct-link-btn" class="inline-flex items-center justify-center w-full px-6 py-3 border border-transparent text-base font-medium rounded-md shadow-sm text-white bg-purple-600 hover:bg-purple-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-purple-500 focus:ring-offset-gray-800">
+                        <span id="generate-direct-link-text">Generate Secure Link</span>
+                    </button>
+                </form>
+            </div>
+            <div id="direct-share-result" class="hidden mt-4 bg-gray-900 p-4 rounded-lg border border-gray-700 text-center">
+                <p class="text-green-400 text-sm font-semibold mb-2">Link created! It will destruct after 5 minutes.</p>
+                <input type="text" id="direct-share-url" readonly class="w-full bg-gray-800 border border-gray-600 rounded p-2 text-white text-sm mb-3 text-center">
+                <button id="copy-direct-link-btn" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-sm font-medium transition">Copy Link</button>
+            </div>
+            <p id="direct-share-error" class="text-sm text-red-400 mt-2"></p>
+        </div>
+    </div>
+
     <div id="password-modal-backdrop" class="hidden modal-backdrop flex items-center justify-center">
         <div class="bg-gray-800 w-full max-w-sm p-6 rounded-2xl shadow-xl m-4">
             <h3 id="password-modal-title" class="text-xl font-bold text-indigo-400 mb-2">Enter Password</h3>
@@ -150,6 +181,17 @@ document.addEventListener('DOMContentLoaded', () => {
     const generateLinkBtn = document.getElementById('generate-link-btn');
     const generateLinkText = document.getElementById('generate-link-text');
     const shareError = document.getElementById('share-error');
+    const directShareModalBackdrop = document.getElementById('direct-share-modal-backdrop');
+    const closeDirectModalBtn = document.getElementById('close-direct-modal-btn');
+    const directShareFormContainer = document.getElementById('direct-share-form-container');
+    const directShareResult = document.getElementById('direct-share-result');
+    const directShareForm = document.getElementById('direct-share-form');
+    const directShareFileName = document.getElementById('direct-share-file-name');
+    const directShareFileIdInput = document.getElementById('direct-share-file-id');
+    const directSharePasswordInput = document.getElementById('direct-share-password');
+    const generateDirectLinkBtn = document.getElementById('generate-direct-link-btn');
+    const generateDirectLinkText = document.getElementById('generate-direct-link-text');
+    const directShareError = document.getElementById('direct-share-error');
     const passwordModalBackdrop = document.getElementById('password-modal-backdrop');
     const passwordModalTitle = document.getElementById('password-modal-title');
     const passwordModalDescription = document.getElementById('password-modal-description');
@@ -245,7 +287,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         <p class="text-xs text-gray-400">Date: ${file.date}</p>
                     </div>
                     <div class="space-x-2 flex-shrink-0">
-                        ${file.source === 'owned' ? `<button class="share-btn bg-green-600 hover:bg-green-700 text-white font-bold py-1 px-3 rounded text-sm transition" data-file-id="${file.id}" data-file-name="${file.name}">Share</button>` : ''}
+                        ${file.source === 'owned' ? `<button class="direct-share-btn bg-purple-600 hover:bg-purple-700 text-white font-bold py-1 px-3 rounded text-sm transition" data-file-id="${file.id}" data-file-name="${file.name}">Direct Share</button>` : ''}
+                        ${file.source === 'owned' ? `<button class="share-btn bg-green-600 hover:bg-green-700 text-white font-bold py-1 px-3 rounded text-sm transition" data-file-id="${file.id}" data-file-name="${file.name}">Share Email</button>` : ''}
                         <button class="download-btn bg-blue-600 hover:bg-blue-700 text-white font-bold py-1 px-3 rounded text-sm transition" data-file-id="${file.id}" data-file-name="${file.name}">Download</button>
                         ${file.source === 'owned' ? `<button class="delete-btn bg-red-600 hover:bg-red-700 text-white font-bold py-1 px-3 rounded text-sm transition" data-file-id="${file.id}">Delete</button>` : ''}
                     </div>`;
@@ -309,6 +352,17 @@ document.addEventListener('DOMContentLoaded', () => {
     
     fileListContainer.addEventListener('click', async (e) => {
         const target = e.target;
+        if (target.classList.contains('direct-share-btn')) {
+            const fileId = target.dataset.fileId;
+            const fileName = target.dataset.fileName;
+            directShareFileIdInput.value = fileId;
+            directShareFileName.textContent = fileName;
+            directShareForm.reset();
+            directShareError.textContent = '';
+            directShareFormContainer.classList.remove('hidden');
+            directShareResult.classList.add('hidden');
+            directShareModalBackdrop.classList.remove('hidden');
+        }
         if (target.classList.contains('share-btn')) {
             const fileId = target.dataset.fileId;
             const fileName = target.dataset.fileName;
@@ -450,6 +504,92 @@ document.addEventListener('DOMContentLoaded', () => {
             generateLinkBtn.disabled = false;
             generateLinkText.textContent = 'Share Securely';
         }
+    });
+    
+    closeDirectModalBtn.addEventListener('click', () => directShareModalBackdrop.classList.add('hidden'));
+    directShareModalBackdrop.addEventListener('click', (e) => { if (e.target === directShareModalBackdrop) { directShareModalBackdrop.classList.add('hidden'); } });
+
+    directShareForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        directShareError.textContent = '';
+        generateDirectLinkBtn.disabled = true;
+        generateDirectLinkText.textContent = 'Working...';
+        
+        const fileId = directShareFileIdInput.value;
+        const linkPassword = directSharePasswordInput.value;
+        if (!linkPassword) {
+            directShareError.textContent = 'Password is required.';
+            generateDirectLinkBtn.disabled = false;
+            generateDirectLinkText.textContent = 'Generate Secure Link';
+            return;
+        }
+
+        try {
+            // 1. Fetch original AES key using HEAD
+            generateDirectLinkText.textContent = 'Retrieving Keys...';
+            const headRes = await fetch(`/download/${fileId}`, { method: 'HEAD' });
+            if (!headRes.ok) throw new Error("Could not retrieve file keys.");
+            const userEncryptedAesKeyHex = headRes.headers.get('X-Encrypted-AES-Key');
+            
+            // 2. Authenticate
+            const mainPassword = await getPassword({
+                title: 'Authorize Direct Share',
+                description: 'Enter your main account password to unlock your vault and authorize this share.',
+                submitText: 'Authorize'
+            });
+            
+            generateDirectLinkText.textContent = 'Encrypting...';
+            
+            // 3. Decrypt original AES key
+            const rsaPrivKey = await unlockRsaPrivateKey(mainPassword);
+            const encAesKeyBuffer = hexToArrayBuffer(userEncryptedAesKeyHex);
+            const rawAesKey = await window.crypto.subtle.decrypt({ name: "RSA-OAEP" }, rsaPrivKey, encAesKeyBuffer);
+            
+            // 4. Derive key for direct share using new password and random salt
+            const saltBuffer = window.crypto.getRandomValues(new Uint8Array(16));
+            const saltHex = arrayBufferToHex(saltBuffer);
+            const directShareKey = await deriveKey(linkPassword, saltHex);
+            
+            // 5. Encrypt the raw AES key with the directShareKey using AES-GCM
+            const iv = window.crypto.getRandomValues(new Uint8Array(12));
+            const newEncryptedAesKeyBuffer = await window.crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, directShareKey, rawAesKey);
+            
+            const finalEncKey = new Uint8Array(iv.length + newEncryptedAesKeyBuffer.byteLength);
+            finalEncKey.set(iv);
+            finalEncKey.set(new Uint8Array(newEncryptedAesKeyBuffer), iv.length);
+            const finalEncKeyHex = arrayBufferToHex(finalEncKey);
+            
+            // 6. Share
+            const formData = new FormData();
+            formData.append('file_id', fileId);
+            formData.append('salt_id', saltHex);
+            formData.append('encrypted_aes_key', finalEncKeyHex);
+            
+            generateDirectLinkText.textContent = 'Creating Link...';
+            const shareResponse = await fetch('/api/direct-share', { method: 'POST', body: formData });
+            const result = await shareResponse.json();
+            if (!shareResponse.ok) throw new Error(result.message || 'Failed to generate link.');
+            
+            directShareFormContainer.classList.add('hidden');
+            directShareResult.classList.remove('hidden');
+            document.getElementById('direct-share-url').value = result.share_url;
+            showToast(result.message);
+        } catch (error) {
+            if (error.message !== 'User cancelled the operation.') {
+                directShareError.textContent = error.message;
+            }
+        } finally {
+            generateDirectLinkBtn.disabled = false;
+            generateDirectLinkText.textContent = 'Generate Secure Link';
+        }
+    });
+
+    document.getElementById('copy-direct-link-btn').addEventListener('click', (e) => {
+        e.preventDefault();
+        const urlInput = document.getElementById('direct-share-url');
+        urlInput.select();
+        document.execCommand('copy');
+        showToast('Link copied to clipboard!');
     });
     
     fetchAndDisplayFiles();
