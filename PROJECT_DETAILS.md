@@ -22,7 +22,10 @@ Share files with other VaultFlow users securely. When you share a file:
 ### 4. Multi-Factor Authentication (MFA)
 Protect your account beyond just a password. VaultFlow supports **TOTP (Time-based One-Time Passwords)**, compatible with Google Authenticator, Authy, and other standard MFA apps.
 
-### 5. Secure Key Derivation
+### 5. Direct File Sharing (Ephemeral Links)
+VaultFlow allows creating 5-minute self-destructing, password-protected links for direct file sharing. These ephemeral links ensure that files are securely transmitted and automatically destroyed upon access or expiration, maintaining strict access control without requiring the recipient to have an account.
+
+### 6. Secure Key Derivation
 Your vault's security is tied to your password. We use **PBKDF2** (Password-Based Key Derivation Function 2) with **390,000 iterations** to derive a strong encryption key from your password, making brute-force attacks significantly harder.
 
 ---
@@ -65,13 +68,16 @@ Your vault's security is tied to your password. We use **PBKDF2** (Password-Base
 
 ```text
 VaultFlow/
-├── app.py              # Main Flask application & API routes
-├── schema.sql           # PostgreSQL database schema
-├── templates/           # UI components
-│   ├── index.html       # Landing & Authentication
-│   ├── dashboard.html   # File Management & Encryption Engine
-│   └── share.html       # Shared Link Landing (if applicable)
-├── requirements.txt     # Python dependencies
-├── .env                 # Configuration & Environment variables
-└── alter_db.py          # Database migration tools
+├── app.py                   # Main Flask application & API routes
+├── schema.sql               # PostgreSQL database schema
+├── templates/               # UI components
+│   ├── index.html           # Landing & Authentication
+│   ├── dashboard.html       # File Management & Encryption Engine
+│   └── share.html           # Shared Link Landing & Direct Share Interface
+├── requirements.txt         # Python dependencies
+├── .env                     # Configuration & Environment variables
+├── .gitignore               # Git ignore rules
+├── alter_db.py              # Database migration tool
+├── alter_db_hybrid.py       # Database migration for Hybrid Encryption
+└── alter_db_direct_share.py # Database migration for Direct Share
 ```
