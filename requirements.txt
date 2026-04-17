@@ -1,7 +1,7 @@
 # VaultFlow Backend Dependencies
 
 # Core Framework
-Flask==2.3.2
+Flask>=3.0.0
 Flask-Cors==4.0.1
 Werkzeug==3.0.1
 
