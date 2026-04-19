@@ -50,9 +50,9 @@ export default function RegisterPage() {
     if (!password) {
       newErrors.password = 'Password is required'
     } else {
-      const passwordRegex = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,15}$/;
+      const passwordRegex = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,64}$/;
       if (!passwordRegex.test(password)) {
-        newErrors.password = 'Password must be 8-15 characters and include at least one uppercase letter, one lowercase letter, one number, and one special character (@$!%*?&).';
+        newErrors.password = 'Password must be 8-64 characters and include at least one uppercase letter, one lowercase letter, one number, and one special character (@$!%*?&).';
       }
     }
     if (!confirmPassword) newErrors.confirmPassword = 'Please confirm your password'

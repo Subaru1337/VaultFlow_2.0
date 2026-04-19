@@ -11,6 +11,9 @@ import qrcode
 import re
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
 from werkzeug.middleware.proxy_fix import ProxyFix
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from werkzeug.exceptions import RequestEntityTooLarge
 from dotenv import load_dotenv
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -20,11 +23,36 @@ from cryptography.hazmat.primitives import serialization
 load_dotenv()
 
 app = Flask(__name__)
-app.secret_key = os.urandom(24)
-app.config["JWT_SECRET_KEY"] = os.environ.get("JWT_SECRET_KEY", "vaultflow-super-secret-key")
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "vaultflow-dev-secret-key")
+
+jwt_secret = os.environ.get("JWT_SECRET_KEY")
+if not jwt_secret:
+    raise RuntimeError("FATAL ERROR: JWT_SECRET_KEY must be set in your .env file.")
+app.config["JWT_SECRET_KEY"] = jwt_secret
+
 app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(hours=2)
+app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB limit
 jwt = JWTManager(app)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+
+@app.after_request
+def set_security_headers(response):
+    response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['X-XSS-Protection'] = '1; mode=block'
+    return response
+
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=["200 per day", "50 per hour"],
+    storage_uri="memory://"
+)
+
+@app.errorhandler(RequestEntityTooLarge)
+def handle_file_too_large(e):
+    return jsonify({"success": False, "message": "File is too large. Maximum allowed size is 50MB."}), 413
 
 # LOAD SERVER SIGNING KEY
 SERVER_KEY_PEM_RAW = os.environ.get("SERVER_SIGNING_PRIVATE_KEY_PEM", "")
@@ -69,6 +97,7 @@ def index():
     return render_template("index.html")
 
 @app.route("/register", methods=["POST"])
+@limiter.limit("5 per minute")
 def register():
     try:
         email, password = request.form["email"], request.form["password"]
@@ -79,10 +108,10 @@ def register():
         if not salt_id or not rsa_public_key or not rsa_private_key_enc:
             return jsonify({"success": False, "message": "Missing encryption keys. Please try again."}), 400
 
-        # Password validation: 8-15 chars, 1 symbol, 1 number, 1 capital, 1 small
-        password_regex = r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,15}$"
+        # Password validation: 8-64 chars, 1 symbol, 1 number, 1 capital, 1 small
+        password_regex = r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,64}$"
         if not re.match(password_regex, password):
-            return jsonify({"success": False, "message": "Password must be 8-15 characters and include at least one uppercase letter, one lowercase letter, one number, and one special character (@$!%*?&)."}), 400
+            return jsonify({"success": False, "message": "Password must be 8-64 characters and include at least one uppercase letter, one lowercase letter, one number, and one special character (@$!%*?&)."}), 400
 
         password_hash = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
         totp_secret = pyotp.random_base32()
@@ -126,6 +155,7 @@ def register():
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
 @app.route("/login", methods=["POST"])
+@limiter.limit("5 per minute")
 def login():
     try:
         email, password = request.form["email"], request.form["password"]
@@ -353,6 +383,7 @@ def create_share():
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
 @app.route("/verify_mfa", methods=["POST"])
+@limiter.limit("5 per minute")
 def verify_mfa():
     try:
         if "mfa_user_id" not in session:
@@ -437,20 +468,18 @@ def get_share_data(share_id):
             cursor.execute("DELETE FROM shared_files WHERE expires_at <= CURRENT_TIMESTAMP")
             conn.commit()
             
-            # Atomic fetch and delete for the requested share_id
+            # Fetch without deleting to prevent Link Burn DoS from previews
             cursor.execute("""
-                DELETE FROM shared_files 
+                SELECT file_id, salt_id, encrypted_aes_key 
+                FROM shared_files 
                 WHERE share_id = %s
-                RETURNING file_id, salt_id, encrypted_aes_key
             """, (share_id,))
             share_record = cursor.fetchone()
             
             if not share_record:
-                conn.commit()
-                return jsonify({"success": False, "message": "This secure link has expired, been used, or does not exist."}), 404
+                return jsonify({"success": False, "message": "This secure link has expired or does not exist."}), 404
                 
             file_id, salt_id, encrypted_aes_key = share_record
-            conn.commit()
             
             # Fetch actual file data
             cursor.execute("SELECT encrypted_data, original_filename FROM files WHERE id = %s", (file_id,))
@@ -606,11 +635,22 @@ def add_files_to_folder(folder_id):
             if current_count + len(file_ids) > 10:
                 return jsonify({"success": False, "message": f"Folder limit is 10 files. Currently has {current_count}."}), 400
             
+            cursor.execute("SELECT email FROM users WHERE id = %s", (user_id,))
+            user_email = cursor.fetchone()[0]
+            
+            added_count = 0
             for fid in file_ids:
-                cursor.execute("INSERT INTO folder_files (folder_id, file_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (folder_id, fid))
+                cursor.execute("""
+                    SELECT id FROM files WHERE id = %s AND user_id = %s
+                    UNION
+                    SELECT file_id FROM shared_access WHERE file_id = %s AND recipient_email = %s
+                """, (fid, user_id, fid, user_email))
+                if cursor.fetchone():
+                    cursor.execute("INSERT INTO folder_files (folder_id, file_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (folder_id, fid))
+                    added_count += 1
         conn.commit()
-        log_activity(user_id, "Files Added to Folder", f"Added {len(file_ids)} file(s) to folder '{folder[1]}'")
-        return jsonify({"success": True, "message": f"{len(file_ids)} file(s) added to folder."})
+        log_activity(user_id, "Files Added to Folder", f"Added {added_count} file(s) to folder '{folder[1]}'")
+        return jsonify({"success": True, "message": f"{added_count} file(s) added to folder."})
     except Exception as e:
         conn.rollback()
         print(f"Error in POST /api/folders/<id>/files: {e}")
@@ -798,9 +838,7 @@ def get_folder_share_data(share_id):
                     "encrypted_aes_key": r[3]
                 })
             
-            # Destroy link after metadata fetch
-            cursor.execute("DELETE FROM shared_folder_links WHERE share_id = %s", (share_id,))
-            conn.commit()
+            # Removed destructive DELETE to prevent Link Burn DoS
             
         return jsonify({"success": True, "folder_name": folder_name, "files": files})
     except Exception as e:
