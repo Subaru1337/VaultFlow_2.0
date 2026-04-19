@@ -866,5 +866,6 @@ def get_folder_share_file(file_id):
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5001)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
 
