@@ -99,8 +99,29 @@ try:
 except psycopg2.OperationalError as e:
     raise RuntimeError(f"FATAL ERROR: Could not connect to the database. Check your DATABASE_URL. Error: {e}")
 
-# REMOVED: The fragile @before_request and @after_request handlers.
-# Cursor management is now handled inside each function.
+def ensure_db_connection():
+    """Reconnect to DB if the connection has been dropped (e.g. Supabase idle timeout)."""
+    global conn
+    try:
+        if conn.closed:
+            raise Exception("Connection is closed")
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        try:
+            conn = psycopg2.connect(DATABASE_URL)
+            print("[DB] Reconnected to database successfully.")
+        except Exception as e:
+            print(f"[DB] FATAL: Could not reconnect to database: {e}")
+
+@app.before_request
+def before_request_hook():
+    ensure_db_connection()
+
 
 def log_activity(user_id, action, details=None, cursor=None):
     try:
