@@ -3,7 +3,7 @@ import psycopg2
 import bcrypt
 import uuid
 from datetime import datetime, timedelta, timezone
-from flask import Flask, render_template, request, redirect, url_for, session, jsonify, Response, send_file
+from flask import Flask, request, session, jsonify, Response, send_file
 import io
 import base64
 import pyotp
@@ -126,8 +126,7 @@ def log_activity(user_id, action, details=None, cursor=None):
 
 @app.route("/")
 def index():
-    if "user_id" in session: return redirect(url_for("dashboard"))
-    return render_template("index.html")
+    return jsonify({"status": "VaultFlow API is running", "version": "2.0"}), 200
 
 @app.route("/register", methods=["POST"])
 @limiter.limit("5 per minute")
@@ -225,13 +224,12 @@ def login():
 
 @app.route("/dashboard")
 def dashboard():
-    if "user_id" not in session: return redirect(url_for("index"))
-    return render_template("dashboard.html")
+    return jsonify({"message": "Use the Next.js frontend at your Vercel URL."}), 200
 
 @app.route("/logout")
 def logout():
     session.clear()
-    return redirect(url_for("index"))
+    return jsonify({"success": True, "message": "Logged out."}), 200
 
 @app.route("/upload", methods=["POST"])
 @jwt_required()
@@ -739,16 +737,12 @@ def direct_share():
         conn.commit()
         
         log_activity(user_id, "5-Minute Direct Link Created", f"Generated ephemeral link for file '{original_filename}'")
-        share_url = url_for('view_share', share_id=share_id, _external=True)
-        return jsonify({"success": True, "share_url": share_url, "link_id": share_id, "message": "5-minute destructible link created successfully!"})
+        return jsonify({"success": True, "link_id": share_id, "message": "5-minute destructible link created successfully!"})
     except Exception as e:
         conn.rollback()
         print(f"An error occurred in /api/direct-share: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
-@app.route("/share/<share_id>")
-def view_share(share_id):
-    return render_template("share.html", share_id=share_id)
 
 @app.route("/api/share/<share_id>", methods=["GET"])
 def get_share_data(share_id):
