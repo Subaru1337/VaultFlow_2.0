@@ -94,9 +94,9 @@ export function AddFilesModal({ isOpen, onClose, folderId, onFilesAdded }: AddFi
       ) : (
         <>
           <div className="max-h-64 overflow-y-auto space-y-2 pr-1 mb-4 scrollbar-thin scrollbar-thumb-white/10">
-            {files.map(file => (
+            {files.map((file, index) => (
               <button
-                key={file.id}
+                key={`${file.id}-${index}`}
                 onClick={() => toggleFile(file.id)}
                 className={`w-full flex items-center gap-3 p-3 rounded-lg border transition-all duration-200 text-left ${
                   file.selected 

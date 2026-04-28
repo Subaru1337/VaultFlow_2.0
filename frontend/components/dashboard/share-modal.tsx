@@ -5,7 +5,7 @@ import { Check } from 'lucide-react'
 import { Modal } from '@/components/modal'
 import { AuthInput } from '@/components/auth-input'
 import { AuthButton } from '@/components/auth-button'
-import { unlockRsaPrivateKey, hexToArrayBuffer, arrayBufferToHex, verifyServerSignature } from '@/lib/crypto'
+import { getOrUnlockPrivateKey, hexToArrayBuffer, arrayBufferToHex, verifyServerSignature } from '@/lib/crypto'
 import { authFetch } from '@/lib/api'
 
 interface ShareModalProps {
@@ -36,7 +36,7 @@ export function ShareModal({ isOpen, onClose, file }: ShareModalProps) {
     setError('')
 
     try {
-      // 1. Fetch recipient's public key and verify signature
+      // 1. Fetch recipient's public key, then verify + import in parallel
       const keyResp = await fetch(`/api/flask/public-key?email=${encodeURIComponent(email)}`);
       const keyData = await keyResp.json();
       if (!keyResp.ok || !keyData.public_key) throw new Error(keyData.message || 'Recipient not found or has no public key');
@@ -45,12 +45,16 @@ export function ShareModal({ isOpen, onClose, file }: ShareModalProps) {
         throw new Error('Public key signature missing. Possible security risk. Sharing aborted.');
       }
 
-      const isValid = await verifyServerSignature(keyData.public_key, keyData.public_key_signature);
+      const recipientPublicJwk = JSON.parse(keyData.public_key);
+
+      // Verify signature and import recipient public key concurrently — independent operations
+      const [isValid, recipientPubKey] = await Promise.all([
+        verifyServerSignature(keyData.public_key, keyData.public_key_signature),
+        window.crypto.subtle.importKey('jwk', recipientPublicJwk, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'])
+      ]);
       if (!isValid) {
         throw new Error('Public key verification failed! The key may have been tampered with. Sharing aborted.');
       }
-
-      const recipientPublicJwk = JSON.parse(keyData.public_key);
 
       // 2. Fetch original AES key from HEAD request
       const fileResp = await authFetch(`/api/flask/download/${file.id}`, { method: 'HEAD' });
@@ -63,14 +67,13 @@ export function ShareModal({ isOpen, onClose, file }: ShareModalProps) {
       const rsaPrivateKeyEncHex = sessionStorage.getItem('rsaPrivateKeyEnc');
       if (!userSalt || !rsaPrivateKeyEncHex) throw new Error("Please log in again.");
       
-      const rsaPrivKey = await unlockRsaPrivateKey(password, userSalt, rsaPrivateKeyEncHex);
+      const rsaPrivKey = await getOrUnlockPrivateKey(password, userSalt, rsaPrivateKeyEncHex);
 
-      // 4. Decrypt original AES key
+      // 4. Decrypt original AES key, then re-encrypt with recipient's key
       const encAesKeyBuffer = hexToArrayBuffer(userEncryptedAesKeyHex);
       const rawAesKey = await window.crypto.subtle.decrypt({ name: "RSA-OAEP" }, rsaPrivKey, encAesKeyBuffer);
 
       // 5. Encrypt AES key with recipient's public key
-      const recipientPubKey = await window.crypto.subtle.importKey("jwk", recipientPublicJwk, { name: "RSA-OAEP", hash: "SHA-256" }, false, ["encrypt"]);
       const recipientEncryptedAesKeyBuffer = await window.crypto.subtle.encrypt({ name: "RSA-OAEP" }, recipientPubKey, rawAesKey);
       const recipientEncryptedAesKeyHex = arrayBufferToHex(recipientEncryptedAesKeyBuffer);
 

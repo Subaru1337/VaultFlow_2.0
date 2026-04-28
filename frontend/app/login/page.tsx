@@ -9,6 +9,7 @@ import { AuthCard } from '@/components/auth-card'
 import { AuthInput } from '@/components/auth-input'
 import { AuthButton } from '@/components/auth-button'
 import { OTPInput } from '@/components/otp-input'
+import { prefetchDashboardData } from '@/lib/api'
 
 type LoginState = 'credentials' | 'mfa'
 
@@ -20,6 +21,7 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [otpError, setOtpError] = useState(false)
+  const [rateLimited, setRateLimited] = useState(false)
 
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault()
@@ -33,6 +35,13 @@ export default function LoginPage() {
 
       try {
         const response = await fetch('/api/flask/login', { method: 'POST', body: formData })
+        
+        if (response.status === 429) {
+          setError('Too many failed attempts. Please try again later.')
+          setLoading(false)
+          return
+        }
+        
         const result = await response.json()
 
         if (response.ok && result.success) {
@@ -44,6 +53,8 @@ export default function LoginPage() {
             sessionStorage.setItem('userEmail', email)
             sessionStorage.setItem('rsaPrivateKeyEnc', result.rsa_private_key_enc)
             sessionStorage.setItem('rsaPublicKey', result.rsa_public_key)
+            // Start prefetch before redirect — dashboard will consume the cached promise
+            prefetchDashboardData(result.access_token)
             router.push('/dashboard')
           }
         } else {
@@ -67,6 +78,14 @@ export default function LoginPage() {
       formData.append('mfa_code', otp)
       try {
         const response = await fetch('/api/flask/verify_mfa', { method: 'POST', body: formData })
+        
+        if (response.status === 429) {
+          setRateLimited(true)
+          setOtpError(false)
+          setLoading(false)
+          return
+        }
+        
         const result = await response.json()
         
         if (response.ok && result.success) {
@@ -75,6 +94,8 @@ export default function LoginPage() {
             sessionStorage.setItem('userEmail', email)
             sessionStorage.setItem('rsaPrivateKeyEnc', result.rsa_private_key_enc)
             sessionStorage.setItem('rsaPublicKey', result.rsa_public_key)
+            // Start prefetch before redirect — dashboard will consume the cached promise
+            prefetchDashboardData(result.access_token)
             router.push('/dashboard')
         } else {
             setOtpError(true)
@@ -167,6 +188,11 @@ export default function LoginPage() {
                   {otpError && (
                     <p className="text-center text-sm text-destructive animate-in fade-in duration-200">
                       Invalid code. Please try again.
+                    </p>
+                  )}
+                  {rateLimited && (
+                    <p className="text-center text-sm text-orange-400 animate-in fade-in duration-200">
+                      Too many failed attempts. Please try again later.
                     </p>
                   )}
 

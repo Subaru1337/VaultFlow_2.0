@@ -5,7 +5,7 @@ import { Modal } from '@/components/modal'
 import { AuthInput } from '@/components/auth-input'
 import { AuthButton } from '@/components/auth-button'
 import { authFetch } from '@/lib/api'
-import { unlockRsaPrivateKey, hexToArrayBuffer, arrayBufferToHex, verifyServerSignature } from '@/lib/crypto'
+import { getOrUnlockPrivateKey, hexToArrayBuffer, arrayBufferToHex, verifyServerSignature } from '@/lib/crypto'
 
 interface ShareFolderModalProps {
   isOpen: boolean
@@ -35,19 +35,20 @@ export function ShareFolderModal({ isOpen, onClose, folderId, folderName }: Shar
       const pubKeyData = await pubKeyResp.json()
       if (!pubKeyResp.ok) throw new Error(pubKeyData.message || 'User not found')
 
-      // 2. Verify server signature
-      const isValid = await verifyServerSignature(pubKeyData.public_key, pubKeyData.public_key_signature)
+      const recipientPublicJwk = JSON.parse(pubKeyData.public_key)
+
+      // 2. Verify server signature and import recipient public key concurrently
+      const [isValid, recipPubKey] = await Promise.all([
+        verifyServerSignature(pubKeyData.public_key, pubKeyData.public_key_signature),
+        window.crypto.subtle.importKey('jwk', recipientPublicJwk, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'])
+      ])
       if (!isValid) throw new Error('Public key verification failed. Aborting.')
 
-      // 3. Import recipient RSA public key (JWK format)
-      const recipientPublicJwk = JSON.parse(pubKeyData.public_key)
-      const recipPubKey = await window.crypto.subtle.importKey('jwk', recipientPublicJwk, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'])
-
-      // 4. Unlock own RSA private key
+      // 3. Unlock own RSA private key
       const userSalt = sessionStorage.getItem('userSalt')
       const rsaPrivateKeyEncHex = sessionStorage.getItem('rsaPrivateKeyEnc')
       if (!userSalt || !rsaPrivateKeyEncHex) throw new Error('Please log in again.')
-      const rsaPrivKey = await unlockRsaPrivateKey(vaultPassword, userSalt, rsaPrivateKeyEncHex)
+      const rsaPrivKey = await getOrUnlockPrivateKey(vaultPassword, userSalt, rsaPrivateKeyEncHex)
 
       // 5. Fetch folder files
       const filesResp = await authFetch(`/api/flask/api/folders/${folderId}/files`)
@@ -55,20 +56,38 @@ export function ShareFolderModal({ isOpen, onClose, folderId, folderName }: Shar
       const folderFiles = await filesResp.json()
       if (folderFiles.length === 0) throw new Error('Folder is empty. Nothing to share.')
 
-      // 6. For each file: download to get encrypted AES key, decrypt it, re-encrypt with recipient's key
-      const fileKeys = []
-      for (const file of folderFiles) {
-        const dlResp = await authFetch(`/api/flask/download/${file.id}`, { method: 'HEAD' })
-        if (!dlResp.ok) continue
-        const encAesKeyHex = dlResp.headers.get('X-Encrypted-AES-Key')
-        if (!encAesKeyHex) continue
-
-        const encAesKeyBuffer = hexToArrayBuffer(encAesKeyHex)
-        const rawAesKey = await window.crypto.subtle.decrypt({ name: 'RSA-OAEP' }, rsaPrivKey, encAesKeyBuffer)
-        const reEncryptedAesKey = await window.crypto.subtle.encrypt({ name: 'RSA-OAEP' }, recipPubKey, rawAesKey)
-
-        fileKeys.push({ file_id: file.id, encrypted_aes_key: arrayBufferToHex(reEncryptedAesKey) })
+      if (folderFiles.some((f: any) => f.source === 'shared')) {
+        throw new Error('This folder contains shared files and cannot be shared. You can only share folders containing files you own.')
       }
+
+      // 6. Batch-fetch all encrypted AES keys in a single request (replaces N HEAD calls)
+      const batchResp = await authFetch('/api/flask/api/files/keys/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileIds: folderFiles.map((f: any) => f.id) })
+      })
+      if (!batchResp.ok) throw new Error('Could not fetch file keys')
+      const keyMap: Record<string, string> = await batchResp.json()
+
+      // 7. Decrypt + re-encrypt each AES key in parallel
+      const fileKeysPromises = folderFiles.map(async (file: any) => {
+        try {
+          const encAesKeyHex = keyMap[String(file.id)]
+          if (!encAesKeyHex) return null
+
+          const encAesKeyBuffer = hexToArrayBuffer(encAesKeyHex)
+          const rawAesKey = await window.crypto.subtle.decrypt({ name: 'RSA-OAEP' }, rsaPrivKey, encAesKeyBuffer)
+          const reEncryptedAesKey = await window.crypto.subtle.encrypt({ name: 'RSA-OAEP' }, recipPubKey, rawAesKey)
+
+          return { file_id: file.id, encrypted_aes_key: arrayBufferToHex(reEncryptedAesKey) }
+        } catch (err) {
+          console.error(`Failed to process file ${file.id}`, err)
+          return null
+        }
+      })
+      
+      const fileKeysResults = await Promise.all(fileKeysPromises)
+      const fileKeys = fileKeysResults.filter(Boolean)
 
       if (fileKeys.length === 0) throw new Error('Could not process any files.')
 

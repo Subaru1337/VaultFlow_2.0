@@ -54,41 +54,66 @@ export default function FolderSharePage({ params }: { params: Promise<{ id: stri
       const passwordKey = await window.crypto.subtle.importKey('raw', encoder.encode(password), { name: 'PBKDF2' }, false, ['deriveKey'])
 
       // Step 3: Process each file
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i]
-        setProgress(`Decrypting file ${i + 1} of ${files.length}: ${file.filename}`)
-
-        // 3a: Decrypt AES key with link password
-        const [ivHex, saltHex] = file.salt_id.split(':')
-        const encAesKeyBuffer = hexToArrayBuffer(file.encrypted_aes_key)
-        const saltBuffer = hexToArrayBuffer(saltHex)
-        const linkIvBuffer = hexToArrayBuffer(ivHex)
-
-        const linkAesKey = await window.crypto.subtle.deriveKey(
-          { name: 'PBKDF2', salt: saltBuffer, iterations: 100000, hash: 'SHA-256' },
-          passwordKey, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
-        )
-
-        let rawAesKey
+      let completed = 0;
+      const filePromises = files.map(async (file: any, i: number) => {
         try {
-          rawAesKey = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: linkIvBuffer }, linkAesKey, encAesKeyBuffer)
-        } catch {
-          throw new Error('Decryption failed. Incorrect password.')
+          // 3a: Decrypt AES key with link password
+          const [ivHex, saltHex] = file.salt_id.split(':')
+          const encAesKeyBuffer = hexToArrayBuffer(file.encrypted_aes_key)
+          const saltBuffer = hexToArrayBuffer(saltHex)
+          const linkIvBuffer = hexToArrayBuffer(ivHex)
+
+          const linkAesKey = await window.crypto.subtle.deriveKey(
+            { name: 'PBKDF2', salt: saltBuffer, iterations: 100000, hash: 'SHA-256' },
+            passwordKey, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
+          )
+
+          let rawAesKey
+          try {
+            rawAesKey = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: linkIvBuffer }, linkAesKey, encAesKeyBuffer)
+          } catch {
+            throw new Error('Decryption failed. Incorrect password.')
+          }
+
+          // 3b: Download encrypted file blob
+          const fileResp = await fetch(`/api/flask/api/folder-share/file/${file.file_id}`)
+          if (!fileResp.ok) return null
+          const encryptedBuffer = await fileResp.arrayBuffer()
+
+          // 3c: Decrypt file
+          const aesKey = await window.crypto.subtle.importKey('raw', rawAesKey, { name: 'AES-GCM' }, false, ['decrypt'])
+          const fileIv = encryptedBuffer.slice(0, 12)
+          const fileData = encryptedBuffer.slice(12)
+          const decryptedBuffer = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: fileIv }, aesKey, fileData)
+
+          let finalBuffer: ArrayBuffer = decryptedBuffer;
+          let finalFilename = file.filename;
+          if (finalFilename.endsWith('.gz')) {
+            try {
+              finalBuffer = await new Response(
+                new Blob([decryptedBuffer]).stream().pipeThrough(new (window as any).DecompressionStream('gzip'))
+              ).arrayBuffer();
+              finalFilename = finalFilename.slice(0, -3); // strip .gz
+            } catch {
+              finalBuffer = decryptedBuffer;
+            }
+          }
+
+          completed++;
+          setProgress(`Decrypted ${completed} of ${files.length} files...`);
+
+          return { filename: finalFilename, decryptedBuffer: finalBuffer }
+        } catch (err: any) {
+          console.error(`Failed to decrypt file ${file.filename}`, err)
+          if (err.message.includes('Incorrect password')) throw err;
+          return null
         }
+      })
 
-        // 3b: Download encrypted file blob
-        const fileResp = await fetch(`/api/flask/api/folder-share/file/${file.file_id}`)
-        if (!fileResp.ok) continue
-        const encryptedBuffer = await fileResp.arrayBuffer()
-
-        // 3c: Decrypt file
-        const aesKey = await window.crypto.subtle.importKey('raw', rawAesKey, { name: 'AES-GCM' }, false, ['decrypt'])
-        const fileIv = encryptedBuffer.slice(0, 12)
-        const fileData = encryptedBuffer.slice(12)
-        const decryptedBuffer = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: fileIv }, aesKey, fileData)
-
-        // 3d: Add to ZIP
-        zip.file(file.filename, decryptedBuffer)
+      const decryptedFiles = await Promise.all(filePromises)
+      
+      for (const res of decryptedFiles) {
+        if (res) zip.file(res.filename, res.decryptedBuffer)
       }
 
       // Step 4: Generate ZIP and download

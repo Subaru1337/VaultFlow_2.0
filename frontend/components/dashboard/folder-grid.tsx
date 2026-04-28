@@ -55,9 +55,9 @@ export function FolderGrid({ folders, onOpen, onCreate, onDelete }: FolderGridPr
         </div>
       ) : (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-          {folders.map(folder => (
+          {folders.map((folder, index) => (
             <div
-              key={folder.id}
+              key={`${folder.id}-${index}`}
               className="group relative bg-[#0D1117] border border-white/5 rounded-xl p-4 cursor-pointer hover:border-primary/30 hover:bg-white/[0.02] hover:-translate-y-1 transition-all duration-200"
               onClick={() => onOpen(folder)}
             >

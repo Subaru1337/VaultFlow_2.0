@@ -7,6 +7,7 @@ import { Folder, Users, Clock, Settings, Lock } from 'lucide-react'
 import { VaultLogo } from '@/components/vault-logo'
 import { cn } from '@/lib/utils'
 import { authFetch } from '@/lib/api'
+import { clearPrivateKeyCache } from '@/lib/crypto'
 
 const navItems = [
   { href: '/dashboard', label: 'My Vault', icon: Folder },
@@ -25,6 +26,7 @@ export function Sidebar() {
       console.error(e);
     } finally {
       sessionStorage.clear();
+      clearPrivateKeyCache();
       router.push('/');
     }
   }

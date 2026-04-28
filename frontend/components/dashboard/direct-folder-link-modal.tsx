@@ -5,7 +5,7 @@ import { Clock, Copy, Check } from 'lucide-react'
 import { Modal } from '@/components/modal'
 import { AuthInput } from '@/components/auth-input'
 import { AuthButton } from '@/components/auth-button'
-import { unlockRsaPrivateKey, hexToArrayBuffer, arrayBufferToHex } from '@/lib/crypto'
+import { getOrUnlockPrivateKey, hexToArrayBuffer, arrayBufferToHex } from '@/lib/crypto'
 import { authFetch } from '@/lib/api'
 
 interface DirectFolderLinkModalProps {
@@ -50,43 +50,61 @@ export function DirectFolderLinkModal({ isOpen, onClose, folderId, folderName }:
       const userSalt = sessionStorage.getItem('userSalt')
       const rsaPrivateKeyEncHex = sessionStorage.getItem('rsaPrivateKeyEnc')
       if (!userSalt || !rsaPrivateKeyEncHex) throw new Error('Please log in again.')
-      const rsaPrivKey = await unlockRsaPrivateKey(vaultPassword, userSalt, rsaPrivateKeyEncHex)
+      const rsaPrivKey = await getOrUnlockPrivateKey(vaultPassword, userSalt, rsaPrivateKeyEncHex)
 
       // 2. Fetch folder files
       const filesResp = await authFetch(`/api/flask/api/folders/${folderId}/files`)
       if (!filesResp.ok) throw new Error('Could not fetch folder files')
       const folderFiles = await filesResp.json()
       if (folderFiles.length === 0) throw new Error('Folder is empty.')
+      
+      if (folderFiles.some((f: any) => f.source === 'shared')) {
+        throw new Error('This folder contains shared files and cannot be shared. You can only share folders containing files you own.')
+      }
 
-      // 3. For each file: decrypt AES key, re-encrypt with link password
+      // 3. Batch-fetch all AES keys in one request (replaces N HEAD calls)
+      const batchResp = await authFetch('/api/flask/api/files/keys/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileIds: folderFiles.map((f: any) => f.id) })
+      })
+      if (!batchResp.ok) throw new Error('Could not fetch file keys')
+      const keyMap: Record<string, string> = await batchResp.json()
+
+      // 4. For each file: decrypt AES key, re-encrypt with link password
       const encoder = new TextEncoder()
       const passwordKey = await window.crypto.subtle.importKey('raw', encoder.encode(linkPassword), { name: 'PBKDF2' }, false, ['deriveKey'])
 
-      const fileKeys = []
-      for (const file of folderFiles) {
-        const dlResp = await authFetch(`/api/flask/download/${file.id}`, { method: 'HEAD' })
-        if (!dlResp.ok) continue
-        const encAesKeyHex = dlResp.headers.get('X-Encrypted-AES-Key')
-        if (!encAesKeyHex) continue
+      const fileKeysPromises = folderFiles.map(async (file: any) => {
+        try {
+          const encAesKeyHex = keyMap[String(file.id)]
+          if (!encAesKeyHex) return null
 
-        const encAesKeyBuffer = hexToArrayBuffer(encAesKeyHex)
-        const rawAesKey = await window.crypto.subtle.decrypt({ name: 'RSA-OAEP' }, rsaPrivKey, encAesKeyBuffer)
+          const encAesKeyBuffer = hexToArrayBuffer(encAesKeyHex)
+          const rawAesKey = await window.crypto.subtle.decrypt({ name: 'RSA-OAEP' }, rsaPrivKey, encAesKeyBuffer)
 
-        // Derive per-file link key with unique salt
-        const linkSalt = window.crypto.getRandomValues(new Uint8Array(16))
-        const linkAesKey = await window.crypto.subtle.deriveKey(
-          { name: 'PBKDF2', salt: linkSalt, iterations: 100000, hash: 'SHA-256' },
-          passwordKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']
-        )
-        const linkIv = window.crypto.getRandomValues(new Uint8Array(12))
-        const linkEncryptedRawAesKeyBuffer = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv: linkIv }, linkAesKey, rawAesKey)
+          // Derive per-file link key with unique salt
+          const linkSalt = window.crypto.getRandomValues(new Uint8Array(16))
+          const linkAesKey = await window.crypto.subtle.deriveKey(
+            { name: 'PBKDF2', salt: linkSalt, iterations: 100000, hash: 'SHA-256' },
+            passwordKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']
+          )
+          const linkIv = window.crypto.getRandomValues(new Uint8Array(12))
+          const linkEncryptedRawAesKeyBuffer = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv: linkIv }, linkAesKey, rawAesKey)
 
-        fileKeys.push({
-          file_id: file.id,
-          salt_id: `${arrayBufferToHex(linkIv)}:${arrayBufferToHex(linkSalt)}`,
-          encrypted_aes_key: arrayBufferToHex(linkEncryptedRawAesKeyBuffer)
-        })
-      }
+          return {
+            file_id: file.id,
+            salt_id: `${arrayBufferToHex(linkIv)}:${arrayBufferToHex(linkSalt)}`,
+            encrypted_aes_key: arrayBufferToHex(linkEncryptedRawAesKeyBuffer)
+          }
+        } catch (err) {
+          console.error(`Failed to process file ${file.id}`, err)
+          return null
+        }
+      })
+      
+      const fileKeysResults = await Promise.all(fileKeysPromises)
+      const fileKeys = fileKeysResults.filter(Boolean)
 
       if (fileKeys.length === 0) throw new Error('Could not process files.')
 

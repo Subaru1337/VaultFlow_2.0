@@ -4,14 +4,11 @@ __pycache__/
 *$py.class
 *.so
 .Python
-env/
 build/
 develop-eggs/
 dist/
-downloads/
 eggs/
 .eggs/
-lib/
 lib64/
 parts/
 sdist/
@@ -26,7 +23,7 @@ venv/
 .venv/
 ENV/
 
-# Environment Variables
+# Environment Variables (CRITICAL - never commit secrets)
 .env
 .flaskenv
 
@@ -77,6 +74,16 @@ yarn-error.log*
 # Server Signing Keys (CRITICAL - never commit)
 server_signing_key.pem
 server_verify_key.pem
+
+# One-off database migration scripts (already applied, not needed on server)
+alter_db*.py
+
+# Key generation utility (one-time setup tool, reveals signing key blueprint)
+generate_server_keys.py
+
+# Resolved/draft docs
+*.resolved
+optimization_suggestions.md
 
 # Misc
 *.bak

@@ -3,13 +3,14 @@ import psycopg2
 import bcrypt
 import uuid
 from datetime import datetime, timedelta, timezone
-from flask import Flask, render_template, request, redirect, url_for, session, jsonify, Response
+from flask import Flask, render_template, request, redirect, url_for, session, jsonify, Response, send_file
 import io
 import base64
 import pyotp
 import qrcode
 import re
-from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
+from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, get_jwt
+import redis as redis_lib
 from werkzeug.middleware.proxy_fix import ProxyFix
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -23,7 +24,10 @@ from cryptography.hazmat.primitives import serialization
 load_dotenv()
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("FLASK_SECRET_KEY", "vaultflow-dev-secret-key")
+flask_secret = os.environ.get("FLASK_SECRET_KEY")
+if not flask_secret:
+    raise RuntimeError("FATAL ERROR: FLASK_SECRET_KEY must be set in your .env file.")
+app.secret_key = flask_secret
 
 jwt_secret = os.environ.get("JWT_SECRET_KEY")
 if not jwt_secret:
@@ -31,6 +35,8 @@ if not jwt_secret:
 app.config["JWT_SECRET_KEY"] = jwt_secret
 
 app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(hours=2)
+app.config["JWT_BLOCKLIST_ENABLED"] = True
+app.config["JWT_BLOCKLIST_TOKEN_CHECKS"] = ["access"]
 app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB limit
 jwt = JWTManager(app)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
@@ -43,11 +49,28 @@ def set_security_headers(response):
     response.headers['X-XSS-Protection'] = '1; mode=block'
     return response
 
+# Redis client — falls back to in-memory if REDIS_URL is not set
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
+try:
+    redis_client = redis_lib.from_url(REDIS_URL, decode_responses=True)
+    redis_client.ping()
+    print(f"[Redis] Connected successfully.")
+except Exception as e:
+    print(f"[Redis] WARNING: Could not connect to Redis ({e}). Blocklisting disabled.")
+    redis_client = None
+
+@jwt.token_in_blocklist_loader
+def check_if_token_revoked(jwt_header, jwt_payload):
+    if redis_client is None:
+        return False
+    jti = jwt_payload["jti"]
+    return redis_client.exists(f"blocklist:{jti}") > 0
+
 limiter = Limiter(
     get_remote_address,
     app=app,
     default_limits=["200 per day", "50 per hour"],
-    storage_uri="memory://"
+    storage_uri=REDIS_URL
 )
 
 @app.errorhandler(RequestEntityTooLarge)
@@ -79,16 +102,26 @@ except psycopg2.OperationalError as e:
 # REMOVED: The fragile @before_request and @after_request handlers.
 # Cursor management is now handled inside each function.
 
-def log_activity(user_id, action, details=None):
+def log_activity(user_id, action, details=None, cursor=None):
     try:
-        with conn.cursor() as cursor:
+        if cursor is not None:
+            # If a cursor is provided, use it without committing
+            # (allows batch operations in transactions)
             cursor.execute(
                 "INSERT INTO activity_logs (user_id, action, details) VALUES (%s, %s, %s)",
                 (user_id, action, details)
             )
-        conn.commit()
+        else:
+            # Legacy behavior: create a new cursor and commit
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO activity_logs (user_id, action, details) VALUES (%s, %s, %s)",
+                    (user_id, action, details)
+                )
+            conn.commit()
     except Exception as e:
-        conn.rollback()
+        if cursor is None:
+            conn.rollback()
         print(f"Failed to log activity: {e}")
 
 @app.route("/")
@@ -186,6 +219,7 @@ def login():
         
         return jsonify({"success": False, "message": "Invalid credentials."}), 401
     except Exception as e:
+        conn.rollback()
         print(f"Error in /login: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
@@ -218,6 +252,157 @@ def upload_file():
         print(f"Error in /upload: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
+import time
+
+@app.route("/api/files/upload-chunk", methods=["POST"])
+@jwt_required()
+def upload_chunk():
+    # Route-level size guard: 2MB chunk + multipart overhead
+    if request.content_length and request.content_length > 4 * 1024 * 1024:
+        return jsonify({"error": "Chunk too large"}), 413
+
+    try:
+        user_id = get_jwt_identity()
+
+        # --- Stale part cleanup (files older than 1 hour) ---
+        tmp_dir = "/tmp"
+        now = time.time()
+        for fname in os.listdir(tmp_dir):
+            if fname.startswith("vaultflow_") and fname.endswith(".part"):
+                fpath = os.path.join(tmp_dir, fname)
+                try:
+                    if now - os.path.getmtime(fpath) > 3600:
+                        os.remove(fpath)
+                except Exception:
+                    pass
+
+        # --- Parse fields ---
+        upload_id   = request.form.get("uploadId")
+        chunk_index = request.form.get("chunkIndex")
+        total_chunks = request.form.get("totalChunks")
+        chunk_file  = request.files.get("chunk")
+
+        if not all([upload_id, chunk_index is not None, total_chunks, chunk_file]):
+            return jsonify({"error": "Missing required fields"}), 400
+
+        chunk_index  = int(chunk_index)
+        total_chunks = int(total_chunks)
+
+        # Sanitise upload_id to prevent path traversal
+        import re as _re
+        if not _re.match(r'^[0-9a-f\-]{36}$', upload_id):
+            return jsonify({"error": "Invalid uploadId"}), 400
+
+        # --- Save this chunk ---
+        part_path = f"/tmp/vaultflow_{upload_id}_{chunk_index}.part"
+        chunk_file.save(part_path)
+
+        # --- Intermediate chunk: just acknowledge ---
+        if chunk_index < total_chunks - 1:
+            return jsonify({"received": chunk_index + 1, "total": total_chunks}), 200
+
+        # --- Final chunk: assemble, insert, cleanup ---
+        filename          = request.form.get("filename")
+        encrypted_aes_key = request.form.get("encryptedAesKey")
+
+        if not filename or not encrypted_aes_key:
+            return jsonify({"error": "Missing filename or encryptedAesKey on final chunk"}), 400
+
+        # Reassemble all parts in order
+        assembled = bytearray()
+        for i in range(total_chunks):
+            p = f"/tmp/vaultflow_{upload_id}_{i}.part"
+            with open(p, "rb") as f:
+                assembled.extend(f.read())
+
+        # Delete all part files
+        for i in range(total_chunks):
+            p = f"/tmp/vaultflow_{upload_id}_{i}.part"
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+        encrypted_data = bytes(assembled)
+
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO files (user_id, original_filename, encrypted_data, encrypted_aes_key) VALUES (%s, %s, %s, %s) RETURNING id",
+                (user_id, filename, encrypted_data, encrypted_aes_key)
+            )
+            new_file_id = cursor.fetchone()[0]
+        conn.commit()
+
+        log_activity(user_id, "File Encrypted & Uploaded", f"Uploaded '{filename}' (chunked)")
+        return jsonify({"fileId": str(new_file_id), "filename": filename}), 200
+
+    except Exception as e:
+        conn.rollback()
+        print(f"Error in /api/files/upload-chunk: {e}")
+        return jsonify({"error": "An internal server error occurred."}), 500
+
+
+
+
+@app.route("/api/files/keys/batch", methods=["POST"])
+@jwt_required()
+def get_file_keys_batch():
+    """
+    Return encrypted AES keys for a list of file IDs in one request.
+    Caller must own the file OR have shared_access to it.
+    Response: { "<file_id>": "<encrypted_aes_key_hex>", ... }
+    """
+    try:
+        user_id = get_jwt_identity()
+        file_ids = request.json.get("fileIds", []) if request.json else []
+
+        if not file_ids or not isinstance(file_ids, list):
+            return jsonify({"error": "fileIds must be a non-empty list"}), 400
+        if len(file_ids) > 50:
+            return jsonify({"error": "Maximum 50 file IDs per batch"}), 400
+
+        # Validate that all IDs are integers to prevent injection
+        try:
+            file_ids = [int(fid) for fid in file_ids]
+        except (ValueError, TypeError):
+            return jsonify({"error": "All fileIds must be integers"}), 400
+
+        with conn.cursor() as cursor:
+            # Get caller's email for shared_access lookup
+            cursor.execute("SELECT email FROM users WHERE id = %s", (user_id,))
+            row = cursor.fetchone()
+            if not row:
+                return jsonify({"error": "User not found"}), 404
+            email = row[0]
+
+            # Owned files
+            cursor.execute(
+                "SELECT id, encrypted_aes_key FROM files WHERE id = ANY(%s) AND user_id = %s",
+                (file_ids, user_id)
+            )
+            result = {str(r[0]): r[1] for r in cursor.fetchall()}
+
+            # Shared files (only those not already found as owned)
+            missing = [fid for fid in file_ids if str(fid) not in result]
+            if missing:
+                cursor.execute(
+                    """
+                    SELECT s.file_id, s.encrypted_aes_key
+                    FROM shared_access s
+                    WHERE s.file_id = ANY(%s) AND s.recipient_email = %s AND s.access_revoked = FALSE
+                    """,
+                    (missing, email)
+                )
+                for r in cursor.fetchall():
+                    result[str(r[0])] = r[1]
+
+        return jsonify(result), 200
+
+    except Exception as e:
+        print(f"Error in /api/files/keys/batch: {e}")
+        return jsonify({"error": "An internal server error occurred."}), 500
+
+
 @app.route("/files", methods=["GET"])
 @jwt_required()
 def list_files():
@@ -233,10 +418,10 @@ def list_files():
         files = []
         with conn.cursor() as cursor:
             # 1. Owned files
-            cursor.execute("SELECT id, original_filename, created_at, 'owned' as source FROM files WHERE user_id = %s ORDER BY created_at DESC", (user_id,))
+            cursor.execute("SELECT id, original_filename, created_at, 'owned' as source FROM files WHERE user_id = %s AND is_deleted_by_owner = FALSE ORDER BY created_at DESC", (user_id,))
             for r in cursor.fetchall():
                 iso_date = r[2].isoformat() + "Z" if r[2].tzinfo is None else r[2].isoformat()
-                files.append({"id": r[0], "name": r[1], "date": iso_date, "source": r[3], "owner": email})
+                files.append({"id": r[0], "name": r[1], "date": iso_date, "source": r[3], "owner": email, "revoked": False})
             
             # 2. Files Shared With Me
             cursor.execute("""
@@ -244,16 +429,16 @@ def list_files():
                 FROM shared_access s 
                 JOIN files f ON s.file_id = f.id 
                 JOIN users u ON f.user_id = u.id
-                WHERE s.recipient_email = %s 
+                WHERE s.recipient_email = %s AND s.access_revoked = FALSE
                 ORDER BY s.created_at DESC
             """, (email,))
             for r in cursor.fetchall():
                 iso_date = r[2].isoformat() + "Z" if r[2].tzinfo is None else r[2].isoformat()
-                files.append({"id": r[0], "name": r[1], "date": iso_date, "source": r[3], "owner": r[4]})
+                files.append({"id": r[0], "name": r[1], "date": iso_date, "source": r[3], "owner": r[4], "revoked": False})
 
             # 3. Files Shared By Me (Audit log)
             cursor.execute("""
-                SELECT f.id, f.original_filename, s.created_at, 'shared_by_me' as source, s.recipient_email as owner
+                SELECT f.id, f.original_filename, s.created_at, 'shared_by_me' as source, s.recipient_email as owner, s.access_revoked
                 FROM shared_access s 
                 JOIN files f ON s.file_id = f.id 
                 WHERE f.user_id = %s 
@@ -261,10 +446,11 @@ def list_files():
             """, (user_id,))
             for r in cursor.fetchall():
                 iso_date = r[2].isoformat() + "Z" if r[2].tzinfo is None else r[2].isoformat()
-                files.append({"id": r[0], "name": r[1], "date": iso_date, "source": r[3], "owner": r[4]})
+                files.append({"id": r[0], "name": r[1], "date": iso_date, "source": r[3], "owner": r[4], "revoked": r[5]})
                 
         return jsonify(files)
     except Exception as e:
+        conn.rollback()
         print(f"Error in /files: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
@@ -285,22 +471,41 @@ def download_file(file_id):
             if file_data:
                 encrypted_blob, original_filename, encrypted_aes_key = file_data
                 log_activity(user_id, "File Decrypted & Downloaded", f"Downloaded file '{original_filename}'")
-                return Response(bytes(encrypted_blob), mimetype='application/octet-stream', headers={"Content-Disposition": f"attachment;filename={original_filename}.enc", "X-Encrypted-AES-Key": encrypted_aes_key})
+                
+                resp = send_file(
+                    io.BytesIO(bytes(encrypted_blob)),
+                    mimetype='application/octet-stream',
+                    as_attachment=True,
+                    download_name=f"{original_filename}.enc",
+                    conditional=False
+                )
+                resp.headers["X-Encrypted-AES-Key"] = encrypted_aes_key
+                return resp
                 
             cursor.execute("""
                 SELECT f.encrypted_data, f.original_filename, s.encrypted_aes_key 
                 FROM shared_access s 
                 JOIN files f ON s.file_id = f.id 
-                WHERE s.file_id = %s AND s.recipient_email = %s
+                WHERE s.file_id = %s AND s.recipient_email = %s AND s.access_revoked = FALSE
             """, (file_id, email))
             shared_data = cursor.fetchone()
             if shared_data:
                 encrypted_blob, original_filename, encrypted_aes_key = shared_data
                 log_activity(user_id, "File Decrypted & Downloaded", f"Downloaded shared file '{original_filename}'")
-                return Response(bytes(encrypted_blob), mimetype='application/octet-stream', headers={"Content-Disposition": f"attachment;filename={original_filename}.enc", "X-Encrypted-AES-Key": encrypted_aes_key})
                 
+                resp = send_file(
+                    io.BytesIO(bytes(encrypted_blob)),
+                    mimetype='application/octet-stream',
+                    as_attachment=True,
+                    download_name=f"{original_filename}.enc",
+                    conditional=False
+                )
+                resp.headers["X-Encrypted-AES-Key"] = encrypted_aes_key
+                return resp
+        
         return jsonify({"success": False, "message": "File not found or permission denied"}), 404
     except Exception as e:
+        conn.rollback()
         print(f"Error in /download: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
@@ -310,15 +515,49 @@ def delete_file(file_id):
     try:
         user_id = get_jwt_identity()
         with conn.cursor() as cursor:
-            cursor.execute("SELECT original_filename FROM files WHERE id = %s AND user_id = %s", (file_id, user_id))
+            # 1. Try to fetch as owner
+            cursor.execute("SELECT original_filename, is_deleted_by_owner FROM files WHERE id = %s AND user_id = %s", (file_id, user_id))
             file_data = cursor.fetchone()
-            original_filename = file_data[0] if file_data else f"ID {file_id}"
+            
+            if not file_data:
+                # 2. Check if they are a shared recipient
+                cursor.execute("SELECT email FROM users WHERE id = %s", (user_id,))
+                user_email = cursor.fetchone()[0]
+                
+                cursor.execute("SELECT f.original_filename FROM shared_access s JOIN files f ON s.file_id = f.id WHERE s.file_id = %s AND s.recipient_email = %s", (file_id, user_email))
+                shared_data = cursor.fetchone()
+                
+                if shared_data:
+                    # It's a shared file, mark access as revoked
+                    cursor.execute("UPDATE shared_access SET access_revoked = TRUE WHERE file_id = %s AND recipient_email = %s", (file_id, user_email))
+                    conn.commit()
+                    log_activity(user_id, "Removed Shared Access", f"Removed access to shared file '{shared_data[0]}'")
+                    return jsonify({"success": True, "message": "Removed shared access to file."})
+                else:
+                    return jsonify({"success": False, "message": "File not found or access denied."}), 404
+                    
+            if file_data[1]:
+                return jsonify({"success": False, "message": "File not found or access denied."}), 404
+            
+            original_filename = file_data[0]
 
-            cursor.execute("DELETE FROM files WHERE id = %s AND user_id = %s RETURNING id", (file_id, user_id))
-            deleted_id = cursor.fetchone()
+            cursor.execute("SELECT COUNT(*) FROM shared_access WHERE file_id = %s", (file_id,))
+            share_count = cursor.fetchone()[0]
+            
+            cursor.execute("SELECT COUNT(*) FROM shared_folder_link_files WHERE file_id = %s", (file_id,))
+            link_count = cursor.fetchone()[0]
+            
+            deleted_id = None
+            if share_count > 0 or link_count > 0:
+                cursor.execute("UPDATE files SET is_deleted_by_owner = TRUE WHERE id = %s AND user_id = %s RETURNING id", (file_id, user_id))
+                deleted_id = cursor.fetchone()
+                cursor.execute("DELETE FROM folder_files WHERE file_id = %s", (file_id,))
+            else:
+                cursor.execute("DELETE FROM files WHERE id = %s AND user_id = %s RETURNING id", (file_id, user_id))
+                deleted_id = cursor.fetchone()
         conn.commit()
         if deleted_id: 
-            log_activity(user_id, "File Permanently Deleted", f"Deleted file '{original_filename}'")
+            log_activity(user_id, "File Deleted", f"Deleted file '{original_filename}'")
             return jsonify({"success": True, "message": "File deleted."})
         return jsonify({"success": False, "message": "File not found or permission denied."}), 404
     except Exception as e:
@@ -382,6 +621,56 @@ def create_share():
         print(f"An error occurred in /create-share: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
+@app.route("/api/revoke-access", methods=["POST"])
+@jwt_required()
+def revoke_access():
+    try:
+        data = request.get_json()
+        file_id = data.get('file_id')
+        recipient_email = data.get('recipient_email')
+        
+        if not file_id or not recipient_email:
+            return jsonify({"success": False, "message": "Missing file ID or recipient email."}), 400
+            
+        user_id = get_jwt_identity()
+        with conn.cursor() as cursor:
+            # Verify the caller is the owner of the file
+            cursor.execute("SELECT original_filename FROM files WHERE id = %s AND user_id = %s", (file_id, user_id))
+            file_record = cursor.fetchone()
+            if not file_record:
+                return jsonify({"success": False, "message": "File not found or permission denied."}), 404
+            
+            original_filename = file_record[0]
+            
+            # Check if share exists and isn't already revoked
+            cursor.execute("SELECT id FROM shared_access WHERE file_id = %s AND recipient_email = %s AND access_revoked = FALSE", (file_id, recipient_email))
+            if not cursor.fetchone():
+                return jsonify({"success": False, "message": "Active share not found for this user."}), 404
+                
+            # Revoke access
+            cursor.execute("UPDATE shared_access SET access_revoked = TRUE WHERE file_id = %s AND recipient_email = %s", (file_id, recipient_email))
+            
+            # Log for the recipient
+            cursor.execute("SELECT email FROM users WHERE id = %s", (user_id,))
+            sender_email = cursor.fetchone()[0]
+            
+            cursor.execute("SELECT id FROM users WHERE email = %s", (recipient_email,))
+            recip_record = cursor.fetchone()
+            if recip_record:
+                cursor.execute(
+                    "INSERT INTO activity_logs (user_id, action, details) VALUES (%s, %s, %s)",
+                    (recip_record[0], "Access Revoked by Owner", f"Your access to '{original_filename}' was revoked by {sender_email}")
+                )
+                
+        conn.commit()
+        log_activity(user_id, "Revoked Access", f"Revoked access to '{original_filename}' for {recipient_email}")
+        return jsonify({"success": True, "message": "Access successfully revoked."})
+        
+    except Exception as e:
+        conn.rollback()
+        print(f"Error in /api/revoke-access: {e}")
+        return jsonify({"success": False, "message": "An internal server error occurred."}), 500
+
 @app.route("/verify_mfa", methods=["POST"])
 @limiter.limit("5 per minute")
 def verify_mfa():
@@ -413,6 +702,7 @@ def verify_mfa():
                 
         return jsonify({"success": False, "message": "Invalid MFA code."}), 401
     except Exception as e:
+        conn.rollback()
         print(f"Error in /verify_mfa: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
@@ -468,11 +758,11 @@ def get_share_data(share_id):
             cursor.execute("DELETE FROM shared_files WHERE expires_at <= CURRENT_TIMESTAMP")
             conn.commit()
             
-            # Fetch without deleting to prevent Link Burn DoS from previews
+            # Destructive fetch: Delete the link immediately to ensure it's single-use
             cursor.execute("""
-                SELECT file_id, salt_id, encrypted_aes_key 
-                FROM shared_files 
+                DELETE FROM shared_files 
                 WHERE share_id = %s
+                RETURNING file_id, salt_id, encrypted_aes_key
             """, (share_id,))
             share_record = cursor.fetchone()
             
@@ -522,6 +812,7 @@ def get_activity_logs():
                 })
         return jsonify(logs)
     except Exception as e:
+        conn.rollback()
         print(f"Error in /logs: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
@@ -530,9 +821,20 @@ def get_activity_logs():
 def api_logout():
     try:
         user_id = get_jwt_identity()
+        jwt_payload = get_jwt()
+        jti = jwt_payload.get("jti")
+        exp = jwt_payload.get("exp")
+        
+        # Blocklist the token in Redis so it can never be reused
+        if redis_client and jti and exp:
+            ttl = int(exp - datetime.now(timezone.utc).timestamp())
+            if ttl > 0:
+                redis_client.setex(f"blocklist:{jti}", ttl, "revoked")
+        
         log_activity(user_id, "Account Logout", "Logged out securely")
         return jsonify({"success": True})
     except Exception as e:
+        conn.rollback()
         print(f"Error in /api/logout: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
@@ -567,7 +869,7 @@ def get_folders():
                 SELECT f.id, f.name, f.created_at, COUNT(ff.id) as file_count 
                 FROM folders f 
                 LEFT JOIN folder_files ff ON f.id = ff.folder_id 
-                WHERE f.user_id = %s 
+                WHERE f.user_id = %s AND f.is_deleted_by_owner = FALSE
                 GROUP BY f.id 
                 ORDER BY f.created_at DESC
             """, (user_id,))
@@ -594,6 +896,7 @@ def get_folders():
                 folders.append({"id": r[0], "name": r[1], "created_at": iso_date, "file_count": r[3], "shared": True, "owner": r[4]})
         return jsonify(folders)
     except Exception as e:
+        conn.rollback()
         print(f"Error in GET /api/folders: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
@@ -603,8 +906,20 @@ def delete_folder(folder_id):
     try:
         user_id = get_jwt_identity()
         with conn.cursor() as cursor:
-            cursor.execute("DELETE FROM folders WHERE id = %s AND user_id = %s RETURNING name", (folder_id, user_id))
-            deleted = cursor.fetchone()
+            cursor.execute("SELECT name, is_deleted_by_owner FROM folders WHERE id = %s AND user_id = %s", (folder_id, user_id))
+            folder_data = cursor.fetchone()
+            if not folder_data or folder_data[1]:
+                return jsonify({"success": False, "message": "Folder not found."}), 404
+            
+            cursor.execute("SELECT COUNT(*) FROM shared_folders WHERE folder_id = %s", (folder_id,))
+            share_count = cursor.fetchone()[0]
+            
+            if share_count > 0:
+                cursor.execute("UPDATE folders SET is_deleted_by_owner = TRUE WHERE id = %s AND user_id = %s RETURNING name", (folder_id, user_id))
+                deleted = cursor.fetchone()
+            else:
+                cursor.execute("DELETE FROM folders WHERE id = %s AND user_id = %s RETURNING name", (folder_id, user_id))
+                deleted = cursor.fetchone()
         conn.commit()
         if deleted:
             log_activity(user_id, "Folder Deleted", f"Deleted folder '{deleted[0]}'")
@@ -617,6 +932,7 @@ def delete_folder(folder_id):
 
 @app.route("/api/folders/<int:folder_id>/files", methods=["POST"])
 @jwt_required()
+@limiter.limit("50 per minute")
 def add_files_to_folder(folder_id):
     try:
         user_id = get_jwt_identity()
@@ -685,14 +1001,15 @@ def get_folder_files(folder_id):
                 FROM folder_files ff 
                 JOIN files f ON ff.file_id = f.id 
                 JOIN users u ON f.user_id = u.id
-                WHERE ff.folder_id = %s
+                WHERE ff.folder_id = %s AND (NOT f.is_deleted_by_owner OR f.user_id != %s)
                 ORDER BY ff.added_at DESC
-            """, (user_id, user_id, email, folder_id))
+            """, (user_id, user_id, email, folder_id, user_id))
             for r in cursor.fetchall():
                 iso_date = r[2].isoformat() + "Z" if r[2].tzinfo is None else r[2].isoformat()
                 files.append({"id": r[0], "name": r[1], "date": iso_date, "source": r[3], "owner": r[4]})
         return jsonify(files)
     except Exception as e:
+        conn.rollback()
         print(f"Error in GET /api/folders/<id>/files: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
@@ -728,6 +1045,15 @@ def share_folder(folder_id):
             return jsonify({"success": False, "message": "Missing required data."}), 400
         
         with conn.cursor() as cursor:
+            # Enforce ownership check to prevent privilege escalation loophole
+            file_ids = [fk['file_id'] for fk in file_keys]
+            if file_ids:
+                format_strings = ','.join(['%s'] * len(file_ids))
+                cursor.execute(f"SELECT COUNT(*) FROM files WHERE id IN ({format_strings}) AND user_id = %s", (*file_ids, user_id))
+                owned_count = cursor.fetchone()[0]
+                if owned_count != len(file_ids):
+                    return jsonify({"success": False, "message": "Cannot share folder. It contains files you do not own."}), 403
+
             cursor.execute("SELECT id, name FROM folders WHERE id = %s AND user_id = %s", (folder_id, user_id))
             folder = cursor.fetchone()
             if not folder:
@@ -778,6 +1104,15 @@ def direct_share_folder(folder_id):
             return jsonify({"success": False, "message": "Missing required data."}), 400
         
         with conn.cursor() as cursor:
+            # Enforce ownership check to prevent privilege escalation loophole
+            file_ids = [fk['file_id'] for fk in file_keys]
+            if file_ids:
+                format_strings = ','.join(['%s'] * len(file_ids))
+                cursor.execute(f"SELECT COUNT(*) FROM files WHERE id IN ({format_strings}) AND user_id = %s", (*file_ids, user_id))
+                owned_count = cursor.fetchone()[0]
+                if owned_count != len(file_ids):
+                    return jsonify({"success": False, "message": "Cannot generate link. Folder contains files you do not own."}), 403
+
             cursor.execute("SELECT id, name FROM folders WHERE id = %s AND user_id = %s", (folder_id, user_id))
             folder = cursor.fetchone()
             if not folder:
@@ -814,23 +1149,28 @@ def get_folder_share_data(share_id):
             cursor.execute("DELETE FROM shared_folder_links WHERE expires_at <= CURRENT_TIMESTAMP")
             conn.commit()
             
-            cursor.execute("SELECT folder_name FROM shared_folder_links WHERE share_id = %s", (share_id,))
+            # Get the folder link (and lock it to prevent race conditions)
+            cursor.execute("SELECT folder_name FROM shared_folder_links WHERE share_id = %s FOR UPDATE", (share_id,))
             link = cursor.fetchone()
             if not link:
                 return jsonify({"success": False, "message": "This folder link has expired or been used."}), 404
             
             folder_name = link[0]
             
-            # Get all file entries
+            # Get all file entries BEFORE deleting
             cursor.execute("""
                 SELECT sfl.file_id, f.original_filename, sfl.salt_id, sfl.encrypted_aes_key
                 FROM shared_folder_link_files sfl
                 JOIN files f ON sfl.file_id = f.id
                 WHERE sfl.share_id = %s
             """, (share_id,))
+            files_data = cursor.fetchall()
+
+            # Now safely delete the link (which will cascade delete the file entries)
+            cursor.execute("DELETE FROM shared_folder_links WHERE share_id = %s", (share_id,))
             
             files = []
-            for r in cursor.fetchall():
+            for r in files_data:
                 files.append({
                     "file_id": r[0],
                     "filename": r[1],
@@ -856,16 +1196,186 @@ def get_folder_share_file(file_id):
                 return jsonify({"success": False, "message": "File not found."}), 404
             
             encrypted_blob, original_filename = file_record
-            return Response(
-                bytes(encrypted_blob),
+            return send_file(
+                io.BytesIO(bytes(encrypted_blob)),
                 mimetype='application/octet-stream',
-                headers={"Content-Disposition": f"attachment;filename={original_filename}.enc"}
+                as_attachment=True,
+                download_name=f"{original_filename}.enc",
+                conditional=False
             )
     except Exception as e:
+        conn.rollback()
         print(f"Error in GET /api/folder-share/file: {e}")
         return jsonify({"success": False, "message": "An internal server error occurred."}), 500
 
+@app.route("/api/files/bulk", methods=["DELETE"])
+@jwt_required()
+def delete_files_bulk():
+    try:
+        user_id = get_jwt_identity()
+        file_ids = request.json.get('fileIds', [])
+        if not file_ids:
+            return jsonify({"success": False, "message": "No files specified."}), 400
+        
+        deleted = 0
+        skipped = 0
+        
+        with conn.cursor() as cursor:
+            for fid in file_ids:
+                try:
+                    cursor.execute("SELECT original_filename, is_deleted_by_owner FROM files WHERE id = %s AND user_id = %s", (fid, user_id))
+                    file_data = cursor.fetchone()
+                    if not file_data or file_data[1]:
+                        skipped += 1
+                        continue
+                    
+                    original_filename = file_data[0]
+                    
+                    cursor.execute("SELECT COUNT(*) FROM shared_access WHERE file_id = %s", (fid,))
+                    share_count = cursor.fetchone()[0]
+                    
+                    cursor.execute("SELECT COUNT(*) FROM shared_folder_link_files WHERE file_id = %s", (fid,))
+                    link_count = cursor.fetchone()[0]
+                    
+                    if share_count > 0 or link_count > 0:
+                        cursor.execute("UPDATE files SET is_deleted_by_owner = TRUE WHERE id = %s AND user_id = %s RETURNING id", (fid, user_id))
+                        cursor.execute("DELETE FROM folder_files WHERE file_id = %s", (fid,))
+                    else:
+                        cursor.execute("DELETE FROM files WHERE id = %s AND user_id = %s RETURNING id", (fid, user_id))
+                    
+                    if cursor.rowcount > 0:
+                        log_activity(user_id, "File Deleted", f"Deleted file '{original_filename}'", cursor)
+                        deleted += 1
+                    else:
+                        skipped += 1
+                except Exception as ex:
+                    print(f"Error deleting file {fid}: {ex}")
+                    skipped += 1
+        conn.commit()
+        return jsonify({"success": True, "deleted": deleted, "skipped": skipped})
+    except Exception as e:
+        conn.rollback()
+        print(f"Error in DELETE /api/files/bulk: {e}")
+        return jsonify({"success": False, "message": "An internal server error occurred."}), 500
+
+@app.route("/api/folders/<int:folder_id>/files/bulk", methods=["POST"])
+@jwt_required()
+def add_files_to_folder_bulk(folder_id):
+    try:
+        user_id = get_jwt_identity()
+        file_ids = request.json.get('fileIds', [])
+        if not file_ids:
+            return jsonify({"success": False, "message": "No files specified."}), 400
+            
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT id, name FROM folders WHERE id = %s AND user_id = %s", (folder_id, user_id))
+            folder = cursor.fetchone()
+            if not folder:
+                return jsonify({"success": False, "message": "Folder not found."}), 404
+                
+            cursor.execute("SELECT COUNT(*) FROM folder_files WHERE folder_id = %s", (folder_id,))
+            current_count = cursor.fetchone()[0]
+            if current_count + len(file_ids) > 10:
+                return jsonify({"success": False, "message": f"Folder would exceed 10 file limit."}), 400
+                
+            cursor.execute("SELECT email FROM users WHERE id = %s", (user_id,))
+            user_email = cursor.fetchone()[0]
+            
+            added = 0
+            skipped = 0
+            for fid in file_ids:
+                try:
+                    cursor.execute("""
+                        SELECT id FROM files WHERE id = %s AND user_id = %s
+                        UNION
+                        SELECT file_id FROM shared_access WHERE file_id = %s AND recipient_email = %s
+                    """, (fid, user_id, fid, user_email))
+                    if cursor.fetchone():
+                        cursor.execute("SELECT 1 FROM folder_files WHERE folder_id = %s AND file_id = %s", (folder_id, fid))
+                        if cursor.fetchone():
+                            skipped += 1
+                            continue
+                        
+                        cursor.execute("INSERT INTO folder_files (folder_id, file_id) VALUES (%s, %s)", (folder_id, fid))
+                        added += 1
+                    else:
+                        skipped += 1
+                except Exception as ex:
+                    print(f"Error adding file {fid} to folder: {ex}")
+                    skipped += 1
+        
+        conn.commit()
+        if added > 0:
+            log_activity(user_id, "Files Added to Folder", f"Added {added} files to folder '{folder[1]}'")
+        return jsonify({"success": True, "added": added, "skipped": skipped})
+    except Exception as e:
+        conn.rollback()
+        print(f"Error in POST /api/folders/<id>/files/bulk: {e}")
+        return jsonify({"success": False, "message": "An internal server error occurred."}), 500
+
+@app.route("/api/share/bulk", methods=["POST"])
+@jwt_required()
+def create_share_bulk():
+    try:
+        user_id = get_jwt_identity()
+        data = request.json
+        recipient_email = data.get('recipientEmail')
+        files = data.get('files', [])
+        
+        if not recipient_email or not files:
+            return jsonify({"success": False, "message": "Missing required data."}), 400
+            
+        shared = 0
+        skipped = 0
+        
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT email FROM users WHERE id = %s", (user_id,))
+            sender_email = cursor.fetchone()[0]
+            
+            cursor.execute("SELECT id FROM users WHERE email = %s", (recipient_email,))
+            recip_record = cursor.fetchone()
+            
+            for file_data in files:
+                fid = file_data.get('fileId')
+                encrypted_aes_key = file_data.get('encryptedAesKey')
+                
+                if not fid or not encrypted_aes_key:
+                    skipped += 1
+                    continue
+                    
+                try:
+                    cursor.execute("SELECT id, original_filename FROM files WHERE id = %s AND user_id = %s", (fid, user_id))
+                    file_record = cursor.fetchone()
+                    if not file_record:
+                        skipped += 1
+                        continue
+                        
+                    original_filename = file_record[1]
+                    
+                    cursor.execute("SELECT 1 FROM shared_access WHERE file_id = %s AND recipient_email = %s", (fid, recipient_email))
+                    if cursor.fetchone():
+                        skipped += 1
+                        continue
+                        
+                    cursor.execute("INSERT INTO shared_access (file_id, recipient_email, encrypted_aes_key) VALUES (%s, %s, %s)", (fid, recipient_email, encrypted_aes_key))
+                    shared += 1
+                    log_activity(user_id, "Internal Vault Share", f"Shared file '{original_filename}' with {recipient_email}", cursor)
+                    if recip_record:
+                        cursor.execute(
+                            "INSERT INTO activity_logs (user_id, action, details) VALUES (%s, %s, %s)",
+                            (recip_record[0], "File Received", f"'{original_filename}' was shared with you by {sender_email}")
+                        )
+                except Exception as ex:
+                    print(f"Error bulk sharing file {fid}: {ex}")
+                    skipped += 1
+        
+        conn.commit()
+        return jsonify({"success": True, "shared": shared, "skipped": skipped})
+    except Exception as e:
+        conn.rollback()
+        print(f"Error in POST /api/share/bulk: {e}")
+        return jsonify({"success": False, "message": "An internal server error occurred."}), 500
+
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(port=5001)
 

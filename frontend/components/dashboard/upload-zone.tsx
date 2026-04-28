@@ -46,54 +46,73 @@ export function UploadZone({ onUploadComplete }: UploadZoneProps) {
       const rsaPublicKeyStr = sessionStorage.getItem('rsaPublicKey');
       if (!rsaPublicKeyStr) throw new Error("Missing RSA public key. Please login again.");
 
+      const token = sessionStorage.getItem('accessToken') || '';
+      if (!token) throw new Error("Session token missing. Please login again.");
+
       setPhase('encrypting')
-      setProgress(10) // simulated visual progress
-      
+      setProgress(10)
+
       const aesKey = await window.crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
       const iv = window.crypto.getRandomValues(new Uint8Array(12));
-      const fileBuffer = await file.arrayBuffer();
-      
+
+      // Compress before encrypting — zero-knowledge intact (happens client-side before AES)
+      let dataToEncrypt: ArrayBuffer;
+      let storedFilename = file.name;
+      try {
+        const compressed = await new Response(
+          file.stream().pipeThrough(new (window as any).CompressionStream('gzip'))
+        ).arrayBuffer();
+        // Only use compressed data if it's actually smaller
+        if (compressed.byteLength < file.size) {
+          dataToEncrypt = compressed;
+          storedFilename = file.name + '.gz';
+        } else {
+          dataToEncrypt = await file.arrayBuffer();
+        }
+      } catch {
+        // CompressionStream not supported — fall back to raw
+        dataToEncrypt = await file.arrayBuffer();
+      }
+
       setProgress(50)
-      const encContent = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, aesKey, fileBuffer);
+      const encContent = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, aesKey, dataToEncrypt);
       const encFile = new Uint8Array(iv.length + encContent.byteLength);
       encFile.set(iv);
       encFile.set(new Uint8Array(encContent), iv.length);
-      
+
       setProgress(80)
       const publicJwk = JSON.parse(rsaPublicKeyStr);
       const rsaPubKey = await window.crypto.subtle.importKey("jwk", publicJwk, { name: "RSA-OAEP", hash: "SHA-256" }, false, ["encrypt"]);
       const rawAesKey = await window.crypto.subtle.exportKey("raw", aesKey);
       const encryptedAesKeyBuffer = await window.crypto.subtle.encrypt({ name: "RSA-OAEP" }, rsaPubKey, rawAesKey);
-      
-      const { arrayBufferToHex } = await import('@/lib/crypto');
+
+      const { arrayBufferToHex, uploadInChunks } = await import('@/lib/crypto');
       const encryptedAesKeyHex = arrayBufferToHex(encryptedAesKeyBuffer);
-      
+
       setProgress(100)
       setPhase('uploading')
 
-      const formData = new FormData(); 
-      formData.append('file', new Blob([encFile.buffer])); 
-      formData.append('filename', file.name); 
-      formData.append('encrypted_aes_key', encryptedAesKeyHex);
-      
-      const response = await authFetch('/api/flask/upload', { method: 'POST', body: formData });
-      const result = await response.json();
-      
-      if (!response.ok) throw new Error(result.message || 'Upload failed');
-      
+      await uploadInChunks(
+        encFile.buffer,
+        encryptedAesKeyHex,
+        storedFilename,    // includes .gz suffix when compressed
+        token,
+        (pct) => setProgress(Math.round(pct * 100))
+      );
+
       setPhase('complete')
       await new Promise(r => setTimeout(r, 1000))
     } catch (e: any) {
       console.error(e);
       alert(e.message || "An error occurred during upload.");
     } finally {
-      // Reset
       setFile(null)
       setPhase('idle')
       setProgress(0)
       onUploadComplete?.()
     }
   }
+
 
   const clearFile = () => {
     setFile(null)
@@ -172,7 +191,11 @@ export function UploadZone({ onUploadComplete }: UploadZoneProps) {
               phase === 'complete' ? "text-emerald-500" : "text-muted-foreground"
             )}>
               {phase === 'encrypting' && 'Encrypting...'}
-              {phase === 'uploading' && 'Uploading...'}
+              {phase === 'uploading' && (
+              <span>
+                Uploading... {progress}%
+              </span>
+            )}
               {phase === 'complete' && (
                 <span className="flex items-center gap-2">
                   <Check size={16} /> Complete

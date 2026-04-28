@@ -12,8 +12,10 @@ import { CreateFolderModal } from '@/components/dashboard/create-folder-modal'
 import { AddFilesModal } from '@/components/dashboard/add-files-modal'
 import { ShareFolderModal } from '@/components/dashboard/share-folder-modal'
 import { DirectFolderLinkModal } from '@/components/dashboard/direct-folder-link-modal'
+import { BulkMoveModal } from '@/components/dashboard/bulk-move-modal'
+import { BulkShareModal } from '@/components/dashboard/bulk-share-modal'
 import { useToast } from '@/components/toast-provider'
-import { authFetch } from '@/lib/api'
+import { authFetch, consumePrefetch } from '@/lib/api'
 import { ArrowLeft, Plus, Users, Link } from 'lucide-react'
 
 interface FileItem {
@@ -22,7 +24,7 @@ interface FileItem {
   owner: string
   type: string
   uploadedAt: string
-  source?: string
+  source: string
 }
 
 interface FolderItem {
@@ -64,18 +66,79 @@ export default function DashboardPage() {
     file: null,
   })
 
+  // Bulk states
+  const [bulkMode, setBulkMode] = useState(false)
+  const [selectedFileIds, setSelectedFileIds] = useState<Set<string>>(new Set())
+  const [bulkMoveOpen, setBulkMoveOpen] = useState(false)
+  const [bulkShareOpen, setBulkShareOpen] = useState(false)
+
+  const toggleSelectAll = (selectAll: boolean) => {
+    if (selectAll) {
+      const ids = files.filter(f => f.source === activeTab).map(f => f.id)
+      setSelectedFileIds(new Set(ids))
+    } else {
+      setSelectedFileIds(new Set())
+    }
+  }
+
+  const toggleSelect = (fileId: string) => {
+    setSelectedFileIds(prev => {
+      const next = new Set(prev)
+      if (next.has(fileId)) next.delete(fileId)
+      else next.add(fileId)
+      return next
+    })
+  }
+
+  const handleBulkDelete = async () => {
+    if (!confirm(`Permanently delete ${selectedFileIds.size} files? This cannot be undone.`)) return
+    try {
+      const response = await authFetch('/api/flask/api/files/bulk', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileIds: Array.from(selectedFileIds) })
+      })
+      const data = await response.json()
+      if (response.ok) {
+        setFiles(prev => prev.filter(f => !selectedFileIds.has(f.id)))
+        showToast(`${data.deleted} files deleted${data.skipped ? ` (${data.skipped} skipped)` : ''}`, 'info')
+        setBulkMode(false)
+        setSelectedFileIds(new Set())
+      } else {
+        showToast(data.message || 'Failed to delete files', 'error')
+      }
+    } catch {
+      showToast('Error deleting files', 'error')
+    }
+  }
+
+  const handleBulkMoveSuccess = (added: number, skipped: number) => {
+    showToast(`${added} files added to folder${skipped ? ` (${skipped} skipped)` : ''}`, 'success')
+    setBulkMode(false)
+    setSelectedFileIds(new Set())
+    fetchFolders()
+  }
+
+  const handleBulkShareSuccess = (shared: number, skipped: number) => {
+    showToast(`${shared} files shared${skipped ? ` (${skipped} skipped)` : ''}`, 'success')
+    setBulkMode(false)
+    setSelectedFileIds(new Set())
+  }
+
   const fetchFiles = useCallback(async () => {
     try {
-      const resp = await authFetch('/api/flask/files');
-      if (resp.ok) {
-        const data = await resp.json();
+      // Try the prefetch cache first (populated during login → redirect transition)
+      const cached = await consumePrefetch('files');
+      const data = cached ?? await authFetch('/api/flask/files').then(r => r.ok ? r.json() : null);
+      if (data) {
         setFiles(data.map((f: any) => ({
           id: f.id.toString(),
           name: f.name,
           owner: f.source === 'owned' ? 'You' : (f.owner || 'Unknown'),
           type: f.name.split('.').pop() || 'bin',
           uploadedAt: new Date(f.date).toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
-          source: f.source
+          source: f.source,
+          revoked: f.revoked
         })));
       }
     } catch (e) {
@@ -85,11 +148,10 @@ export default function DashboardPage() {
 
   const fetchFolders = useCallback(async () => {
     try {
-      const resp = await authFetch('/api/flask/api/folders');
-      if (resp.ok) {
-        const data = await resp.json();
-        setFolders(data);
-      }
+      // Try the prefetch cache first
+      const cached = await consumePrefetch('folders');
+      const data = cached ?? await authFetch('/api/flask/api/folders').then(r => r.ok ? r.json() : null);
+      if (data) setFolders(data);
     } catch (e) {
       console.error(e);
     }
@@ -152,6 +214,26 @@ export default function DashboardPage() {
     }
   }
 
+  const handleRevoke = async (file: FileItem) => {
+    if (!confirm(`Are you sure you want to revoke ${file.owner}'s access to this file?`)) return;
+    try {
+      const response = await authFetch('/api/flask/api/revoke-access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_id: file.id, recipient_email: file.owner })
+      })
+      if (response.ok) {
+        showToast('Access revoked successfully', 'success')
+        fetchFiles()
+      } else {
+        const res = await response.json()
+        showToast(res.message || 'Failed to revoke access', 'error')
+      }
+    } catch {
+      showToast('Error revoking access', 'error')
+    }
+  }
+
   // Folder handlers
   const handleCreateFolder = async (name: string) => {
     try {
@@ -196,12 +278,12 @@ export default function DashboardPage() {
   const handlePasswordUnlock = useCallback(async (password: string): Promise<boolean> => {
     if (passwordModal.action === 'download' && passwordModal.file) {
       try {
-        const { unlockRsaPrivateKey, hexToArrayBuffer } = await import('@/lib/crypto');
+        const { getOrUnlockPrivateKey, hexToArrayBuffer } = await import('@/lib/crypto');
         const userSalt = sessionStorage.getItem('userSalt');
         const rsaPrivateKeyEncHex = sessionStorage.getItem('rsaPrivateKeyEnc');
         if (!userSalt || !rsaPrivateKeyEncHex) throw new Error("Missing keys in session");
         
-        const rsaPrivKey = await unlockRsaPrivateKey(password, userSalt, rsaPrivateKeyEncHex);
+        const rsaPrivKey = await getOrUnlockPrivateKey(password, userSalt, rsaPrivateKeyEncHex);
         
         const fileId = passwordModal.file.id;
         showToast('Decrypting file...', 'info');
@@ -221,10 +303,27 @@ export default function DashboardPage() {
         const data = encryptedBuffer.slice(12);
         const decryptedBuffer = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, aesKey, data);
         
-        const blob = new Blob([decryptedBuffer], {type: 'application/octet-stream'});
+        // Decompress if the file was stored with .gz compression flag
+        const storedName: string = passwordModal.file.name;
+        let finalBuffer: ArrayBuffer = decryptedBuffer;
+        let downloadName: string = storedName;
+        if (storedName.endsWith('.gz')) {
+          try {
+            finalBuffer = await new Response(
+              new Blob([decryptedBuffer]).stream().pipeThrough(new (window as any).DecompressionStream('gzip'))
+            ).arrayBuffer();
+            downloadName = storedName.slice(0, -3); // strip .gz
+          } catch {
+            // Decompression failed — serve raw (shouldn't happen for well-formed data)
+            finalBuffer = decryptedBuffer;
+            downloadName = storedName;
+          }
+        }
+        
+        const blob = new Blob([finalBuffer], {type: 'application/octet-stream'});
         const link = document.createElement('a');
         link.href = URL.createObjectURL(blob);
-        link.download = passwordModal.file.name;
+        link.download = downloadName;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
@@ -257,31 +356,48 @@ export default function DashboardPage() {
         )}
 
         {!openFolder && (
-          <div className="flex bg-[#0D1117] p-1 rounded-lg border border-white/5 w-fit">
-            <button 
-              onClick={() => setActiveTab('owned')}
-              className={`px-4 py-2 text-sm font-medium rounded-md transition-all duration-200 ${activeTab === 'owned' ? "bg-primary/20 text-primary" : "text-muted-foreground hover:text-white"}`}
-            >
-              My Vault
-            </button>
-            <button 
-              onClick={() => setActiveTab('shared')}
-              className={`px-4 py-2 text-sm font-medium rounded-md transition-all duration-200 ${activeTab === 'shared' ? "bg-primary/20 text-primary" : "text-muted-foreground hover:text-white"}`}
-            >
-              Shared With Me
-            </button>
-            <button 
-              onClick={() => setActiveTab('shared_by_me')}
-              className={`px-4 py-2 text-sm font-medium rounded-md transition-all duration-200 ${activeTab === 'shared_by_me' ? "bg-primary/20 text-primary" : "text-muted-foreground hover:text-white"}`}
-            >
-              Shared By Me
-            </button>
-            <button 
-              onClick={() => setActiveTab('folders')}
-              className={`px-4 py-2 text-sm font-medium rounded-md transition-all duration-200 ${activeTab === 'folders' ? "bg-primary/20 text-primary" : "text-muted-foreground hover:text-white"}`}
-            >
-              Folders
-            </button>
+          <div className="flex items-center justify-between">
+            <div className="flex bg-[#0D1117] p-1 rounded-lg border border-white/5 w-fit">
+              <button 
+                onClick={() => { setActiveTab('owned'); setBulkMode(false); setSelectedFileIds(new Set()); }}
+                className={`px-4 py-2 text-sm font-medium rounded-md transition-all duration-200 ${activeTab === 'owned' ? "bg-primary/20 text-primary" : "text-muted-foreground hover:text-white"}`}
+              >
+                My Vault
+              </button>
+              <button 
+                onClick={() => { setActiveTab('shared'); setBulkMode(false); setSelectedFileIds(new Set()); }}
+                className={`px-4 py-2 text-sm font-medium rounded-md transition-all duration-200 ${activeTab === 'shared' ? "bg-primary/20 text-primary" : "text-muted-foreground hover:text-white"}`}
+              >
+                Shared With Me
+              </button>
+              <button 
+                onClick={() => { setActiveTab('shared_by_me'); setBulkMode(false); setSelectedFileIds(new Set()); }}
+                className={`px-4 py-2 text-sm font-medium rounded-md transition-all duration-200 ${activeTab === 'shared_by_me' ? "bg-primary/20 text-primary" : "text-muted-foreground hover:text-white"}`}
+              >
+                Shared By Me
+              </button>
+              <button 
+                onClick={() => { setActiveTab('folders'); setBulkMode(false); setSelectedFileIds(new Set()); }}
+                className={`px-4 py-2 text-sm font-medium rounded-md transition-all duration-200 ${activeTab === 'folders' ? "bg-primary/20 text-primary" : "text-muted-foreground hover:text-white"}`}
+              >
+                Folders
+              </button>
+            </div>
+            {(activeTab === 'owned' || activeTab === 'shared') && (
+              <button
+                onClick={() => {
+                  if (bulkMode) {
+                    setBulkMode(false)
+                    setSelectedFileIds(new Set())
+                  } else {
+                    setBulkMode(true)
+                  }
+                }}
+                className="px-4 py-2 text-sm font-medium rounded-lg bg-white/5 border border-white/10 text-white hover:bg-white/10 transition-all duration-200"
+              >
+                {bulkMode ? 'Cancel' : 'Select files'}
+              </button>
+            )}
           </div>
         )}
 
@@ -324,6 +440,7 @@ export default function DashboardPage() {
               onShare={handleShare}
               onDirectLink={handleDirectLink}
               onDelete={handleDelete}
+              onRevoke={handleRevoke}
             />
           </div>
         ) : activeTab === 'folders' ? (
@@ -341,6 +458,11 @@ export default function DashboardPage() {
             onShare={handleShare}
             onDirectLink={handleDirectLink}
             onDelete={handleDelete}
+            onRevoke={handleRevoke}
+            bulkMode={bulkMode}
+            selectedFileIds={selectedFileIds}
+            onToggleSelect={toggleSelect}
+            onSelectAll={toggleSelectAll}
           />
         )}
       </div>
@@ -396,6 +518,36 @@ export default function DashboardPage() {
           folderName={openFolder.name}
         />
       )}
+
+      {bulkMode && selectedFileIds.size > 0 && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 px-6 py-3 rounded-2xl shadow-lg bg-gray-900 text-white animate-in slide-in-from-bottom-10 fade-in duration-300">
+          <span className="text-gray-400 text-sm font-medium">{selectedFileIds.size} file(s) selected</span>
+          <div className="w-px h-6 bg-white/10 mx-1" />
+          <button onClick={() => setBulkMoveOpen(true)} className="px-3 py-1.5 text-sm hover:bg-white/10 rounded-lg transition-colors">
+            Move to folder
+          </button>
+          <button onClick={() => setBulkShareOpen(true)} className="px-3 py-1.5 text-sm hover:bg-white/10 rounded-lg transition-colors">
+            Share
+          </button>
+          <button onClick={handleBulkDelete} className="px-3 py-1.5 text-sm text-red-400 hover:bg-red-400/10 rounded-lg transition-colors">
+            Delete
+          </button>
+        </div>
+      )}
+
+      <BulkMoveModal
+        isOpen={bulkMoveOpen}
+        onClose={() => setBulkMoveOpen(false)}
+        selectedFileIds={selectedFileIds}
+        onMoved={handleBulkMoveSuccess}
+      />
+
+      <BulkShareModal
+        isOpen={bulkShareOpen}
+        onClose={() => setBulkShareOpen(false)}
+        selectedFiles={files.filter(f => selectedFileIds.has(f.id))}
+        onShared={handleBulkShareSuccess}
+      />
     </div>
   )
 }

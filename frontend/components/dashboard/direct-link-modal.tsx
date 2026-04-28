@@ -5,7 +5,7 @@ import { Clock, Copy, Check } from 'lucide-react'
 import { Modal } from '@/components/modal'
 import { AuthInput } from '@/components/auth-input'
 import { AuthButton } from '@/components/auth-button'
-import { unlockRsaPrivateKey, hexToArrayBuffer, arrayBufferToHex } from '@/lib/crypto'
+import { getOrUnlockPrivateKey, hexToArrayBuffer, arrayBufferToHex } from '@/lib/crypto'
 import { authFetch } from '@/lib/api'
 
 interface DirectLinkModalProps {
@@ -59,7 +59,7 @@ export function DirectLinkModal({ isOpen, onClose, file }: DirectLinkModalProps)
       const rsaPrivateKeyEncHex = sessionStorage.getItem('rsaPrivateKeyEnc');
       if (!userSalt || !rsaPrivateKeyEncHex) throw new Error("Please log in again.");
       
-      const rsaPrivKey = await unlockRsaPrivateKey(vaultPassword, userSalt, rsaPrivateKeyEncHex);
+      const rsaPrivKey = await getOrUnlockPrivateKey(vaultPassword, userSalt, rsaPrivateKeyEncHex);
       
       // 3. Decrypt original AES key
       const encAesKeyBuffer = hexToArrayBuffer(userEncryptedAesKeyHex);

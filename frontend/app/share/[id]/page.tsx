@@ -113,9 +113,22 @@ export default function ShareLinkPage({ params }: { params: Promise<{ id: string
           throw new Error('File decryption failed.');
       }
 
+      // Decompress if the file was stored with .gz compression flag
+      let finalBuffer: ArrayBuffer = decryptedBuffer;
+      if (filename.endsWith('.gz')) {
+        try {
+          finalBuffer = await new Response(
+            new Blob([decryptedBuffer]).stream().pipeThrough(new (window as any).DecompressionStream('gzip'))
+          ).arrayBuffer();
+          filename = filename.slice(0, -3); // strip .gz
+        } catch {
+          finalBuffer = decryptedBuffer;
+        }
+      }
+
       // Step 3: Preparing download
       setStepActive(3);
-      const blob = new Blob([decryptedBuffer], {type: 'application/octet-stream'});
+      const blob = new Blob([finalBuffer], {type: 'application/octet-stream'});
       const link = document.createElement('a');
       link.href = URL.createObjectURL(blob);
       link.download = filename;
