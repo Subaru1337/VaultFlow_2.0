@@ -19,10 +19,10 @@ export function Hero() {
     return () => clearTimeout(glitchTimer)
   }, [])
 
-  const headlineWords = ['Your', 'files.', 'Truly', 'Encrypted.']
+  const headlineWords = ['Your', 'Files.', 'Truly', 'Encrypted.']
 
   return (
-    <section 
+    <section
       ref={heroRef}
       className="relative min-h-screen flex flex-col items-center justify-center px-4 pt-24 pb-16"
     >
@@ -54,7 +54,7 @@ export function Hero() {
         </h1>
 
         {/* Tagline */}
-        <p 
+        <p
           className={`
             text-xl md:text-2xl text-muted-foreground font-light mb-4 transition-all duration-700
             ${isVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-6'}
@@ -65,19 +65,19 @@ export function Hero() {
         </p>
 
         {/* Subtitle */}
-        <p 
+        <p
           className={`
             text-muted-foreground max-w-2xl mx-auto mb-10 font-mono text-sm transition-all duration-700
             ${isVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-6'}
           `}
           style={{ transitionDelay: '1200ms' }}
         >
-          Zero-knowledge encrypted storage where even we can&apos;t see your data. 
+          Zero-knowledge encrypted storage where even we can&apos;t see your data.
           Military-grade AES-256 encryption, client-side processing, ephemeral sharing.
         </p>
 
         {/* CTA Buttons */}
-        <div 
+        <div
           className={`
             flex flex-col sm:flex-row items-center justify-center gap-4 mb-16 transition-all duration-700
             ${isVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-6'}
@@ -99,7 +99,7 @@ export function Hero() {
         </div>
 
         {/* Encryption Visualizer */}
-        <div 
+        <div
           className={`
             transition-all duration-1000
             ${isVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-10'}
