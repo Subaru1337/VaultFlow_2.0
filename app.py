@@ -49,28 +49,39 @@ def set_security_headers(response):
     response.headers['X-XSS-Protection'] = '1; mode=block'
     return response
 
-# Redis client — falls back to in-memory if REDIS_URL is not set
-REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
-try:
-    redis_client = redis_lib.from_url(REDIS_URL, decode_responses=True)
-    redis_client.ping()
-    print(f"[Redis] Connected successfully.")
-except Exception as e:
-    print(f"[Redis] WARNING: Could not connect to Redis ({e}). Blocklisting disabled.")
-    redis_client = None
+# Redis client — falls back to in-memory if REDIS_URL is not set or unreachable
+REDIS_URL = os.environ.get("REDIS_URL")
+redis_client = None
+
+if REDIS_URL:
+    try:
+        redis_client = redis_lib.from_url(REDIS_URL, decode_responses=True)
+        redis_client.ping()
+        print("[Redis] Connected successfully.")
+    except Exception as e:
+        print(f"[Redis] WARNING: Could not connect to Redis ({e}). Blocklisting disabled and falling back to in-memory rate limiting.")
+        redis_client = None
+else:
+    print("[Redis] No REDIS_URL configured. Falling back to in-memory rate limiting.")
 
 @jwt.token_in_blocklist_loader
 def check_if_token_revoked(jwt_header, jwt_payload):
     if redis_client is None:
         return False
     jti = jwt_payload["jti"]
-    return redis_client.exists(f"blocklist:{jti}") > 0
+    try:
+        return redis_client.exists(f"blocklist:{jti}") > 0
+    except Exception as e:
+        print(f"[Redis] Error checking blocklist: {e}")
+        return False
 
 limiter = Limiter(
     get_remote_address,
     app=app,
     default_limits=["200 per day", "50 per hour"],
-    storage_uri=REDIS_URL
+    storage_uri=REDIS_URL if redis_client is not None else "memory://",
+    in_memory_fallback_enabled=True,
+    swallow_errors=True
 )
 
 @app.errorhandler(RequestEntityTooLarge)
@@ -842,9 +853,12 @@ def api_logout():
         
         # Blocklist the token in Redis so it can never be reused
         if redis_client and jti and exp:
-            ttl = int(exp - datetime.now(timezone.utc).timestamp())
-            if ttl > 0:
-                redis_client.setex(f"blocklist:{jti}", ttl, "revoked")
+            try:
+                ttl = int(exp - datetime.now(timezone.utc).timestamp())
+                if ttl > 0:
+                    redis_client.setex(f"blocklist:{jti}", ttl, "revoked")
+            except Exception as e:
+                print(f"[Redis] Error revoking token during logout: {e}")
         
         log_activity(user_id, "Account Logout", "Logged out securely")
         return jsonify({"success": True})
